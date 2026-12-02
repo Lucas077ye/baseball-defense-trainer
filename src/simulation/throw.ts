@@ -11,7 +11,7 @@ import {throwDecay,positionThrowSpeed} from '../domain/config';
 //   飞行时间 = (D + k max(0,D-d0)^2/2) / V；k=0 为匀速。不模拟抛物与失误。
 //   `throwerMoveTime` / `receiverMoveTime` / `prepTime` / `flightDuration` 是持续时间。
 
-import { distance, type Vec2 } from '../domain/geometry';
+import { baseCoordinates, distance, type Vec2 } from '../domain/geometry';
 import {
   commit,
   fielderPositionAt,
@@ -314,13 +314,24 @@ export function issueThrowCommand(state: AdvanceState, input: IssueThrowInput): 
 
   const coordinated = planThrowDefense(state,fielders,thrower.id,receiver.id,plan.releasePosition,plan.receivePoint);
   const committed = commit({ ...issued.state, fielders:postThrowFielders(state,coordinated,thrower.id,receiver.id,plan) }, throwBall);
-  const withThrow: AdvanceState = {
+  let withThrow: AdvanceState = {
     ...committed,
     throw: { throwerId: thrower.id, receiverId: receiver.id, plan },
     paused: false,
     pauseReason: null,
   };
-  // 返回时就按当前时刻所属阶段给出归属（通常为释放前 → 出手者）
+    // 首次牵制仍由投手补原垒；后续夹杀传球采用退出通道后随传球轮转。
+    if(state.rules?.chaseRunnerId && state.receivedThrow){
+      const bases=baseCoordinates(state.field),origin=state.rules.origins[state.rules.chaseRunnerId];
+      const back=origin==='second'?'second':'first',front=back==='first'?'second':'third';
+      const base=distance(plan.receivePoint,bases[back])<distance(plan.receivePoint,bases[front])?back:front;
+      const dx=(bases[front].x-bases[back].x)/state.field.baseDistance,dy=(bases[front].y-bases[back].y)/state.field.baseDistance;
+      const signed=(plan.releasePosition.x-bases[back].x)*(-dy)+(plan.releasePosition.y-bases[back].y)*dx;
+      // 保持出手位置所在一侧，不能为进入接替通道横穿跑垒线。
+      const offset=signed<0?Math.min(0,-2-signed):Math.max(0,2-signed);
+      withThrow={...withThrow,rules:{...state.rules,rundownRotations:{...state.rules.rundownRotations,[thrower.id]:{base,exit:{x:plan.releasePosition.x-dy*offset,y:plan.releasePosition.y+dx*offset},phase:'exit',releaseTime:plan.releaseTime}}}};
+    }
+    // 返回时就按当前时刻所属阶段给出归属（通常为释放前 → 出手者）
   return { ...withThrow, ballOwner: throwOwnerAt(withThrow, withThrow.time) };
 }
 /** Prepared relay preset: an onward throw within 60 degrees uses half the normal turn allowance. */

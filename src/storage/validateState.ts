@@ -59,6 +59,14 @@ export function validateState(state: AdvanceState): AdvanceState {
     for(const plan of Object.values(object(rules.flyPlans,'flyPlans')))if(!['observe','tag','advance'].includes(String(plan)))throw new RangeError('高飞策略非法');
     for(const id of array(rules.completedForces,'completedForces'))string(id,'force runner');
     if(rules.chaseRunnerId!==null)string(rules.chaseRunnerId,'chaseRunnerId');
+    if(rules.rundownRotations!==undefined){
+      for(const [id,value] of Object.entries(object(rules.rundownRotations,'夹杀轮转'))){
+        if(!array(record.fielders,'fielders').some(f=>object(f,'fielder').id===id))throw new RangeError('夹杀轮转守备不存在');
+        const r=object(value,'夹杀轮转项');
+        if(!['first','second','third'].includes(String(r.base))||!['exit','cover'].includes(String(r.phase)))throw new RangeError('夹杀轮转目标或阶段非法');
+        point(r.exit,'夹杀退出点');number(r.releaseTime,'夹杀释放时间',0);
+      }
+    }
     if(rules.pendingOut!==null){const out=object(rules.pendingOut,'pendingOut');string(out.runnerId,'out.runnerId');string(out.fielderId,'out.fielderId');if(!['force','tag'].includes(String(out.reason)))throw new RangeError('自动出局原因非法');}
   }
   validateField(record.field);

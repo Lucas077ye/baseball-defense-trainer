@@ -9,6 +9,8 @@ import {returnToBaseAtPause} from './returnCommand';
 import {ballTouchdownTime} from './ball';
 import {predictedHandlingPoint} from './tactics';
 import {planThrow} from './throw';
+import {adoptPath,commit,nextCommandId,recordTraveledSegment,rollbackAt} from './advance';
+import {linePath} from './path';
 const order:RunnerBaseName[]=['home','first','second','third'];
 const visits=new WeakMap<object,ReturnType<typeof basesOnPath>>();
 const SAFETY=.75; // Training margin, not a calibrated probability.
@@ -32,6 +34,23 @@ export function planAutomaticRunners(input:AdvanceState):AdvanceState {
  for(const id of input.runners.map(r=>r.id)){
   if(meta.manualIds.includes(id))continue;
   const r=s.runners.find(r=>r.id===id)!;const reason=(v:string)=>{meta.reasons[id]=v;};
+  if(s.rules?.chaseRunnerId===id && (s.receivedThrow||s.rules.rundownRotations)){
+   const origin=s.rules.origins[id],back=origin==='second'?'second':'first',front=back==='first'?'second':'third';
+   const p=runnerPositionAt(r,s.time),owner=s.fielders.find(f=>f.id===(s.throw?.receiverId??s.ballOwner));
+   const reactAt=s.throw?s.throw.plan.releaseTime+.2:(s.ball?.throwPlan?.arriveTime??0)+.2;
+   if(!owner||s.time<reactAt||r.command==='hold'||(s.throw&&runnerEndTime(r)+.3<s.throw.plan.arriveTime)){reason('夹杀：观察交球，维持当前方向');continue;}
+   if(distance(p,bases[back])<.15||distance(p,bases[front])<.15){reason('已到垒，停止夹杀反应');continue;}
+   const q=s.throw?.plan.receivePoint??fielderPositionAt(owner,s.time),dx=bases[front].x-bases[back].x,dy=bases[front].y-bases[back].y;
+   const ahead=((q.x-p.x)*dx+(q.y-p.y)*dy)/s.field.baseDistance;
+   if(ahead>.75&&!activeReturn(r,s.time)){
+    apply(returnToBaseAtPause({...s,paused:true},id,back));reason('前端持球封住去路，转身返垒');
+   }else if(ahead<-.75&&activeReturn(r,s.time)){
+    const recorded=recordTraveledSegment(r,s.time),rollback=rollbackAt(r,s.time),issued=nextCommandId(s,id);
+    const changed=adoptPath(recorded,s.time,linePath(p,bases[front]),{commandId:issued.commandId});
+    apply(commit(issued.state,{...changed,rollback,runProfile:changed.runProfile?{...changed.runProfile,initialSpeed:0}:undefined}));reason('返垒端持球封住去路，再次转向前位垒');
+   }else reason('夹杀：保持远离持球者的方向');
+   continue;
+  }
   if(s.rules?.mode==='pickoff'){reason('牵制：沿用准备阶段的返垒/前进反应');continue;}
   const position=runnerPositionAt(r,s.time),progress=runnerProgressAt(r,s.time);
   const at=order.find(b=>distance(position,bases[b])<1e-6);

@@ -1,6 +1,6 @@
 # 棒球战术推演板
 
-球队训练用的棒球战术工作台，当前内测版本 0.1.0-beta.28。React + TypeScript + Vite，纯静态网站，可用 GitHub Pages 部署，支持 PWA 离线缓存。
+球队训练用的棒球战术工作台，当前内测版本 0.1.0-beta.29。React + TypeScript + Vite，纯静态网站，可用 GitHub Pages 部署，支持 PWA 离线缓存。
 
 ## 功能
 - 自定义击球、九人守备与跑垒共享模拟时钟。

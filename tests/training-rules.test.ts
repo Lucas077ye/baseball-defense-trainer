@@ -93,6 +93,46 @@ test('夹杀阵形：二垒端提前准备，传球中补位且不覆盖接球�
  const manual={...initial,fielders:initial.fielders.map(f=>f.id==='SS'?{...f,targetKind:'manual' as const}:f)};
  assert.deepEqual(planRundown(manual,release+.01).fielders.find(f=>f.id==='SS'),manual.fielders.find(f=>f.id==='SS'));
 });
+
+test('夹杀连续交球：2B追击返垒跑者，1B退出接替二垒，P接球后跑者再次转向',()=>{
+ let s=nextSessionEvent(pauseSession(startScenario(caseSetup('rundown'),{id:'rundown-rotation'}))).session;
+ s=pauseSession(advanceSession(resumeSession(s),s.state.time+1));
+ const bases=baseCoordinates(s.state.field);
+ s=applyScenarioCommand(s,{kind:'throw',receiverId:'2B',receivePoint:bases.second});
+ assert.equal(s.state.rules!.rundownRotations!['1B'].base,'second');
+ assert.deepEqual(roundtrip(s).state.rules,s.state.rules);
+ s=nextSessionEvent(s).session;assert.equal(s.state.ballOwner,'2B');
+ const at=s.state.time,initial=s;
+ s=pauseSession(advanceSession(resumeSession(s),at+.51));
+ assert.equal(s.situation.outs,0);assert.equal(s.state.runners[0].returning,true);
+ assert.equal(s.state.fielders.find(f=>f.id==='2B')!.reason,'持球追击');
+ assert.match(s.state.fielders.find(f=>f.id==='1B')!.reason!,/夹杀退出通道|夹杀轮转接替/);
+ assert.deepEqual(s.state.fielders.find(f=>f.id==='P')!.target,bases.first);
+ let parts=initial;for(const delta of [.1,.2,.3,.4,.51])parts=pauseSession(advanceSession(resumeSession(roundtrip(parts)),at+delta));
+ assert.deepEqual(parts.state.rules,s.state.rules);
+ assert.deepEqual(runnerPositionAt(parts.state.runners[0],parts.state.time),runnerPositionAt(s.state.runners[0],s.state.time));
+ for(const f of s.state.fielders)assert.deepEqual(fielderPositionAt(f,s.state.time),fielderPositionAt(parts.state.fielders.find(x=>x.id===f.id)!,parts.state.time));
+ s=applyScenarioCommand(s,{kind:'throw',receiverId:'P',receivePoint:bases.first});
+ s=nextSessionEvent(s).session;assert.equal(s.state.ballOwner,'P');assert.equal(s.situation.outs,0);
+ s=pauseSession(advanceSession(resumeSession(s),s.state.time+.51));
+ assert.equal(s.state.runners[0].returning,false);assert.equal(s.state.rules!.rundownRotations!['2B'].base,'first');
+ assert.equal(s.state.fielders.find(f=>f.id==='P')!.reason,'持球追击');
+ assert.deepEqual(roundtrip(s).state.rules,s.state.rules);
+ const replayed=replaySession(s);assert.ok(replayed);
+});
+
+test('夹杀自动反应尊重手动跑垒，坏轮转存档拒绝',()=>{
+ let s=nextSessionEvent(pauseSession(startScenario(caseSetup('rundown'),{id:'rundown-manual'}))).session;
+ s=applyScenarioCommand(s,{kind:'hold',runnerId:'runner1'});
+ s=applyScenarioCommand(s,{kind:'throw',receiverId:'2B',receivePoint:baseCoordinates(s.state.field).second});
+ s=nextSessionEvent(s).session;
+ const before=runnerPositionAt(s.state.runners[0],s.state.time);
+ s=pauseSession(advanceSession(resumeSession(s),s.state.time+.51));
+ assert.deepEqual(runnerPositionAt(s.state.runners[0],s.state.time),before);
+ const data=JSON.parse(encodeSessionJson(encodeSession(s)));
+ for(const state of data.scenario.statePool)if(state.rules?.rundownRotations)state.rules.rundownRotations['1B'].phase='teleport';
+ assert.throws(()=>decodeSessionJson(JSON.stringify(data)),/夹杀轮转/);
+});
 test('接杀：打者自动出局，离垒跑者必须返垒，完成后可再进垒',()=>{
  let s=fly();assert.equal(s.state.lastCatch?.type,'air');assert.equal(s.situation.outs,1);assert.equal(s.state.outRunners[0].reason,'catch');assert.equal(s.state.rules?.retouch.runner1,'first');assert.ok(s.state.runners[0].returning);
  assert.throws(()=>applyScenarioCommand(s,{kind:'retarget',runnerId:'runner1',base:'second',route:'direct'}),/必须先回/);
