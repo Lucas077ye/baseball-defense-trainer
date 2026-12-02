@@ -1,0 +1,28 @@
+{
+  "name": "baseball-defense-trainer",
+  "private": true,
+  "version": "0.1.0-beta.25",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build && node scripts/build-sw.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run test:sim && npm run test:game",
+    "test:game": "esbuild tests/game.test.ts --bundle --format=cjs --platform=node --outfile=tests/.game.test.cjs && node tests/.game.test.cjs",
+    "test:sim": "esbuild tests/simulation.test.ts --bundle --format=cjs --platform=node --outfile=tests/.sim.test.cjs && node tests/.sim.test.cjs",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "~5.6.3",
+    "vite": "^5.4.11",
+    "esbuild": "0.21.5"
+  },
+  "packageManager": "pnpm@10.11.0"
+}

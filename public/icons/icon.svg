@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="棒球战术推演板">
+  <rect width="512" height="512" rx="96" fill="#101512"/>
+  <path d="M256 96 L400 240 L256 384 L112 240 Z" fill="#284b39" stroke="#87c99b" stroke-width="12"/>
+  <circle cx="256" cy="240" r="74" fill="#f4f7f2"/>
+  <path d="M206 196 q28 44 0 88 M306 196 q-28 44 0 88" fill="none" stroke="#b3543a" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="256" cy="240" r="8" fill="#87c99b"/>
+</svg>

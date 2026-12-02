@@ -1,0 +1,8 @@
+node_modules/
+dist/
+tests/*.cjs
+.env
+.env.*
+*.local
+*.log
+.DS_Store
