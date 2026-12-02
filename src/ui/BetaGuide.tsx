@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 
-export const BETA_VERSION = '0.1.0-beta.26';
+export const BETA_VERSION = '0.1.0-beta.27';
 export default function BetaGuide({ context, onProblem }: { context: string; onProblem:(description:string)=>string }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [description, setDescription] = useState('');
@@ -13,11 +13,11 @@ export default function BetaGuide({ context, onProblem }: { context: string; onP
     setNotice('反馈文件已生成，请连同截图或局面 JSON 发给组织者；不会自动提交。');
   };
   return <>
-    <button className="tt-beta-open" type="button" onClick={() => dialog.current?.showModal()}>内测 beta.26 · 指引</button>
+    <button className="tt-beta-open" type="button" onClick={() => dialog.current?.showModal()}>内测 beta.27 · 指引</button>
     <dialog ref={dialog} className="tt-beta-dialog" aria-labelledby="tt-beta-title">
       <div className="tt-beta-heading"><h2 id="tt-beta-title">首次内测指引</h2><button type="button" autoFocus onClick={() => dialog.current?.close()}>关闭</button></div>
       <p className="tt-beta-version">版本 {BETA_VERSION} · 2026-12-02</p>
-      <p>这次先体验操作是否顺手、推演是否符合预期。数值是训练预设，接球由你确认；启用规则辅助时可自动判定部分出局。“准备”中有五个训练案例。</p>
+      <p>这次先体验操作是否顺手、推演是否符合预期。数值是训练预设，接球由你确认；启用规则辅助时可自动判定部分出局。“准备”中有六个训练案例。</p>
       <h3>用 10 分钟走一遍</h3>
       <ol>
         <li>准备：选择打者“一垒停”或“连续二垒”，调整出局数、站位或出球参数。</li>

@@ -58,6 +58,20 @@ test('夹杀：持球者暂停位置不瞬移，传给另一端后球权与共�
  s=applyScenarioCommand(s,{kind:'throw',receiverId:'2B',receivePoint:baseCoordinates(s.state.field).second});s=nextSessionEvent(s).session;assert.equal(s.state.ballOwner,'2B');assert.equal(s.state.pauseReason,'throwComplete');assert.equal(s.situation.outs,0);
 });
 function fly(outs=0){let s=pauseSession(startScenario(makeSetup({automaticOuts:true,outs,runners:[{originBase:'first',leadOff:2,route:'direct',targetBase:'second',flyPlan:'observe'}]}),{id:'fly-rules'}));for(let i=0;i<30&&!s.state.pendingCatch;i++)s=nextSessionEvent(s).session;assert.ok(s.state.pendingCatch);const c=s.state.pendingCatch!;return applyScenarioCommand(s,{kind:'catch',opportunityId:c.id,fielderId:c.candidates[0],result:'catch'});}
+
+test('夹杀入门案例：牵制接稳后可追击、传二垒并安排返垒，存档保持局面',()=>{
+ let s=nextSessionEvent(pauseSession(startScenario(caseSetup('rundown'),{id:'case-rundown-flow'}))).session;
+ assert.equal(s.state.ballOwner,'1B');assert.equal(s.state.pauseReason,'throwComplete');assert.equal(s.situation.outs,0);
+ const bases=baseCoordinates(s.state.field),at=runnerPositionAt(s.state.runners[0],s.state.time);
+ assert.ok(distance(at,bases.first)>1&&distance(at,bases.second)>1);
+ s=beginChase(s,'runner1');
+ s=applyScenarioCommand(s,{kind:'throw',receiverId:'2B',receivePoint:bases.second});
+ s=nextSessionEvent(s).session;
+ assert.equal(s.state.ballOwner,'2B');assert.equal(s.state.pauseReason,'throwComplete');assert.equal(s.situation.outs,0);
+ s=applyScenarioCommand(s,{kind:'return',runnerId:'runner1',base:'first'});
+ assert.equal(s.state.runners[0].returning,true);
+ assert.deepEqual(roundtrip(s).state.autoRun,s.state.autoRun);
+});
 test('接杀：打者自动出局，离垒跑者必须返垒，完成后可再进垒',()=>{
  let s=fly();assert.equal(s.state.lastCatch?.type,'air');assert.equal(s.situation.outs,1);assert.equal(s.state.outRunners[0].reason,'catch');assert.equal(s.state.rules?.retouch.runner1,'first');assert.ok(s.state.runners[0].returning);
  assert.throws(()=>applyScenarioCommand(s,{kind:'retarget',runnerId:'runner1',base:'second',route:'direct'}),/必须先回/);
@@ -825,8 +839,8 @@ test('上线R3：三个连续打席保留历史、三出局停止，下一半局
  const next=startScenario(makeSetup({...s.setup!,outs:0,strikes:0,runners:[]}),{id:'next-half'});assert.equal(next.situation.outs,0);assert.equal(s.situation.outs,3);
 });
 
-test('上线R4：五个案例可准备/开始/推进/存档，问题包可导入且含完整操作记录',()=>{
- assert.equal(TRAINING_CASES.length,5);
+test('上线R4：六个案例可准备/开始/推进/存档，问题包可导入且含完整操作记录',()=>{
+ assert.equal(TRAINING_CASES.length,6);
  for(const c of TRAINING_CASES){let s=pauseSession(startScenario(caseSetup(c.id),{id:'case-'+c.id}));s=nextSessionEvent(s).session;const before=encodeSessionJson(encodeSession(s));const packet=problemBundle(s,{version:'test',date:'2026-12-02',browser:'test',viewport:'1440x900',description:'操作→预期→实际'});const decoded=decodeSessionJson(packet);assert.deepEqual(JSON.parse(encodeSessionJson(encodeSession(decoded))),JSON.parse(before));assert.equal(JSON.parse(packet).diagnostics.description,'操作→预期→实际');assert.deepEqual(decoded.actions,s.actions);}
  assert.throws(()=>caseSetup('unknown'));
 });

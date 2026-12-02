@@ -1469,7 +1469,7 @@ export default function TacticsApp() {
         <aside className="tt-panel">
           <TabBar tab={tab} onChange={setTab} />
           <div className="tt-tab-panel" data-active={tab === 'setup'}>
-            <details className="tt-card tt-training-library"><summary>训练案例 · 五个入门局面</summary><p className="tt-hint">固定训练预设；载入后可自行调整。开始前阅读观察点。</p>{TRAINING_CASES.map(c=><button key={c.id} type="button" onClick={()=>loadCase(c.id)}>{c.name}</button>)}</details>
+            <details className="tt-card tt-training-library"><summary>训练案例 · 六个入门局面</summary><p className="tt-hint">固定训练预设；载入后可自行调整。开始前阅读观察点。</p>{TRAINING_CASES.map(c=><button key={c.id} type="button" onClick={()=>loadCase(c.id)}>{c.name}</button>)}</details>
             {training?<section className="tt-card tt-training-brief" aria-label="案例训练目标"><h3>{training.name}</h3><p>{training.goal}</p><ul>{training.watch.map(t=><li key={t}>{t}</li>)}</ul><p className="tt-hint">复盘：{training.review}</p></section>:null}
             {!session || session.status === 'setup' ? (
               <SetupPanel

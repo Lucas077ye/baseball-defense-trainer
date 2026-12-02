@@ -6,12 +6,13 @@ export const TRAINING_CASES=[
  {id:'single',name:'外野安打回传',goal:'比较直传和一次接应',watch:['主接者拿到球时跑者在哪里？','外野传球后是否保持纵深？'],review:'重演相同局面，比较两种回传到二垒的耗时。',speed:28,angle:15,bearing:-20,origin:'first'},
  {id:'line',name:'边线长打接应',goal:'理解双层接应与守垒接替',watch:['前后层是否站在有效线路上？','谁接替一、二垒，谁防漏传？'],review:'尝试跳过后层，比较接稳时间与守垒空档。',speed:32,angle:35,bearing:40,origin:'second'},
  {id:'pickoff',name:'一垒牵制',goal:'观察传球、扑回与夹杀的时间关系',watch:['投手出手时跑者能否及时回垒？','接稳后谁接替前后垒包？'],review:'对比左右手投手与不同提前离垒距离。',speed:20,angle:0,bearing:0,origin:'first'},
+ {id:'rundown',name:'一二垒间夹杀',goal:'持球逼跑、适时传球，并完成两端接替',watch:['开始后先等一垒手接稳；观察跑者与两端守备的距离。','在临场选择持球追击；需要交球时传向前位垒包，接稳后可让跑者立即返垒。'],review:'重演比较早传与晚传：传球次数、追击距离和漏传保护是否合理？踩垒不等于触杀，接近跑者才会触发触杀判定。',speed:20,angle:0,bearing:0,origin:'first'},
 ] as const;
 export type TrainingCase=typeof TRAINING_CASES[number];
 export function caseSetup(id:string):SetupState{
  const item=TRAINING_CASES.find(c=>c.id===id);if(!item)throw new RangeError('训练案例不存在');
  const config=createSimConfig({throw:trainingThrowConfig(DEFAULT_SIM_CONFIG.throw)}),base=makeSetup({config});
- return makeSetup({name:'案例：'+item.name,config,mode:id==='pickoff'?'pickoff':'hit',automaticOuts:true,autoRunning:true,runningDynamics:true,pitcherHand:'right',pickoffReaction:'return',pickoffDiveSpeed:8,outs:0,
+ return makeSetup({name:'案例：'+item.name,config,mode:(id==='pickoff'||id==='rundown')?'pickoff':'hit',automaticOuts:true,autoRunning:true,runningDynamics:true,pitcherHand:'right',pickoffReaction:id==='rundown'?'advance':'return',pickoffDiveSpeed:8,outs:0,
   hit:{...base.hit,speed:item.speed,launchAngle:item.angle*Math.PI/180,horizontalAngle:item.bearing*Math.PI/180,dragK:id==='line'?0:base.hit.dragK},
-  runners:item.origin?[{originBase:item.origin,leadOff:id==='pickoff'?4:2,route:id==='line'?'twoBag':'direct',targetBase:id==='line'?'home':item.origin==='first'?'second':'third',flyPlan:'observe'}]:[]});
+  runners:item.origin?[{originBase:item.origin,leadOff:id==='rundown'?5:id==='pickoff'?4:2,route:id==='line'?'twoBag':'direct',targetBase:id==='line'?'home':item.origin==='first'?'second':'third',flyPlan:'observe'}]:[]});
 }
