@@ -27,7 +27,7 @@ import {makeSetup,startScenario,replaySession,startReplayBranch,prepareScenario}
 import {pauseSession,nextSessionEvent,advanceSession,resumeSession,applyScenarioCommand,beginChase,recordRunnerOut,appealRetouch,revertToSnapshot,switchBranch} from '../src/state/scenario';
 import {baseCoordinates,distance} from '../src/domain/geometry';
 import {fielderPositionAt,runnerPositionAt} from '../src/simulation/advance';
-import {findRuleOut,forceTarget,settleRules} from '../src/simulation/rules';
+import {findRuleOut,forceTarget,settleRules,planRundown} from '../src/simulation/rules';
 import {encodeSession,encodeSessionJson,decodeSessionJson} from '../src/state/sessionCodec';
 const roundtrip=(s:ReturnType<typeof startScenario>)=>decodeSessionJson(encodeSessionJson(encodeSession(s)));
 function pick(reaction:'hold'|'return'|'advance'='hold',base:'first'|'second'='first',outs=0){return pauseSession(startScenario(makeSetup({mode:'pickoff',outs,pickoffReaction:reaction,runners:[{originBase:base,leadOff:5,route:'direct',targetBase:base==='first'?'second':'third'}]}),{id:'pick-'+reaction+'-'+base}));}
@@ -43,7 +43,10 @@ test('牵制：先真实传球暂停，再追击触杀，P/SS两端补位，读�
 });
 test('牵制：返垒在传球飞行期间发生，持球踩原垒不误判封杀',()=>{
  let s=pick('return');s=nextSessionEvent(s).session;assert.equal(s.situation.outs,0);assert.ok(distance(runnerPositionAt(s.state.runners[0],s.state.time),baseCoordinates(s.state.field).first)<1e-6);assert.equal(s.state.rules?.chaseRunnerId,null);
- assert.equal(findRuleOut(s.state,s.state.time+1),null);s=nextSessionEvent(s).session;assert.equal(s.state.pauseReason,'noAction');assert.equal(s.situation.outs,0);
+ assert.equal(findRuleOut(s.state,s.state.time+1),null);
+ // 传球期间已启动的非夹杀接替可能仍在收尾；推进期间不得误判出局。
+ s=pauseSession(advanceSession(resumeSession(s),s.state.time+10));
+ s=nextSessionEvent(s).session;assert.equal(s.state.pauseReason,'noAction');assert.equal(s.situation.outs,0);
 });
 test('二垒牵制：SS接球，夹杀在二三垒之间，第三出局结束且不能继续',()=>{
  let s=pick('hold','second',2);s=nextSessionEvent(s).session;assert.equal(s.state.ballOwner,'SS');s=nextSessionEvent(s).session;assert.equal(s.situation.outs,3);assert.equal(s.status,'ended');assert.equal(s.endReason,'thirdOut');assert.throws(()=>resumeSession(s));assert.equal(roundtrip(s).status,'ended');
@@ -71,6 +74,24 @@ test('夹杀入门案例：牵制接稳后可追击、传二垒并安排返垒�
  s=applyScenarioCommand(s,{kind:'return',runnerId:'runner1',base:'first'});
  assert.equal(s.state.runners[0].returning,true);
  assert.deepEqual(roundtrip(s).state.autoRun,s.state.autoRun);
+});
+
+test('夹杀阵形：二垒端提前准备，传球中补位且不覆盖接球路线或出手冻结',()=>{
+ const setup=caseSetup('rundown'),bases=baseCoordinates(setup.config.field);
+ const second=setup.fielders.find(f=>f.position==='2B')!,short=setup.fielders.find(f=>f.position==='SS')!;
+ assert.ok(Math.abs(distance(second,bases.second)-1)<1e-7);
+ assert.ok(Math.abs(distance(short,bases.second)-8)<1e-7);
+ const initial=startScenario(setup,{id:'rundown-cover'}).state,release=initial.throw!.plan.releaseTime;
+ const prior=planRundown(initial,Math.max(0,release-.01));
+ assert.deepEqual(prior.fielders.find(f=>f.id==='P'),initial.fielders.find(f=>f.id==='P'));
+ assert.deepEqual(prior.fielders.find(f=>f.id==='1B'),initial.fielders.find(f=>f.id==='1B'));
+ assert.deepEqual(prior.fielders.find(f=>f.id==='2B')!.target,bases.second);
+ const after=planRundown(initial,release+.01),p=after.fielders.find(f=>f.id==='P')!;
+ assert.equal(p.reason,'夹杀后方保护');
+ assert.deepEqual(fielderPositionAt(p,release+.01),fielderPositionAt(initial.fielders.find(f=>f.id==='P')!,release+.01));
+ assert.ok(distance(fielderPositionAt(p,release+.11),fielderPositionAt(p,release+.01))<=p.speed*.1+1e-7);
+ const manual={...initial,fielders:initial.fielders.map(f=>f.id==='SS'?{...f,targetKind:'manual' as const}:f)};
+ assert.deepEqual(planRundown(manual,release+.01).fielders.find(f=>f.id==='SS'),manual.fielders.find(f=>f.id==='SS'));
 });
 test('接杀：打者自动出局，离垒跑者必须返垒，完成后可再进垒',()=>{
  let s=fly();assert.equal(s.state.lastCatch?.type,'air');assert.equal(s.situation.outs,1);assert.equal(s.state.outRunners[0].reason,'catch');assert.equal(s.state.rules?.retouch.runner1,'first');assert.ok(s.state.runners[0].returning);

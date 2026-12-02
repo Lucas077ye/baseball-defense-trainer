@@ -1,5 +1,6 @@
 import {makeSetup,type SetupState} from './setup';
 import {createSimConfig,DEFAULT_SIM_CONFIG,trainingThrowConfig} from '../domain/config';
+import {baseCoordinates} from '../domain/geometry';
 export const TRAINING_CASES=[
  {id:'ground',name:'内野滚地封杀',goal:'先稳定处理，再判断前位垒包',watch:['谁主接，谁守一垒？','传球前跑者离一垒还有多远？'],review:'更早出手与更稳接球，哪个环节影响最大？',speed:22,angle:0,bearing:-20,origin:null},
  {id:'pop',name:'二垒附近高飞',goal:'区分主接、漏接保护与守垒职责',watch:['2B、SS、CF是否各有任务？','接杀后原一垒跑者是否先返垒？'],review:'分别选择接住与漏接，比较全队职责变化。',speed:20,angle:55,bearing:0,origin:'first'},
@@ -12,7 +13,14 @@ export type TrainingCase=typeof TRAINING_CASES[number];
 export function caseSetup(id:string):SetupState{
  const item=TRAINING_CASES.find(c=>c.id===id);if(!item)throw new RangeError('训练案例不存在');
  const config=createSimConfig({throw:trainingThrowConfig(DEFAULT_SIM_CONFIG.throw)}),base=makeSetup({config});
+ const bases=baseCoordinates(config.field),d=config.field.baseDistance;
+ const towardFirst={x:(bases.first.x-bases.second.x)/d,y:(bases.first.y-bases.second.y)/d};
+ // 入门演练从二垒端已准备好的阵形开始；比赛开始后仍按速度移动。
+ const fielders=base.fielders.map(f=>id!=='rundown'?f:f.position==='2B'
+  ?{...f,x:bases.second.x+towardFirst.x,y:bases.second.y+towardFirst.y}
+  :f.position==='SS'?{...f,x:bases.second.x-8*towardFirst.x,y:bases.second.y-8*towardFirst.y}:f);
  return makeSetup({name:'案例：'+item.name,config,mode:(id==='pickoff'||id==='rundown')?'pickoff':'hit',automaticOuts:true,autoRunning:true,runningDynamics:true,pitcherHand:'right',pickoffReaction:id==='rundown'?'advance':'return',pickoffDiveSpeed:8,outs:0,
+  fielders,
   hit:{...base.hit,speed:item.speed,launchAngle:item.angle*Math.PI/180,horizontalAngle:item.bearing*Math.PI/180,dragK:id==='line'?0:base.hit.dragK},
   runners:item.origin?[{originBase:item.origin,leadOff:id==='rundown'?5:id==='pickoff'?4:2,route:id==='line'?'twoBag':'direct',targetBase:id==='line'?'home':item.origin==='first'?'second':'third',flyPlan:'observe'}]:[]});
 }
