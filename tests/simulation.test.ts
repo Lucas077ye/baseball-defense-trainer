@@ -2583,6 +2583,39 @@ test('外野追球：途中满足接球条件时提前触发机会', () => {
   assert.ok(next.time < ballTouchdownTime(ball), '早于触地');
 });
 
+test('外野地滚球：CF在补位途中先接触，不能等待RF主接或CF目标到位', () => {
+  const ball = rollBall(vec2(0, 70), 8, 2);
+  const cf = {...autoFielder('cf', 'CF', vec2(0, 75), 2),
+    target: vec2(0, 100), assignment: 'backup' as const, reason: 'protect:fly'};
+  const rf = {...autoFielder('rf', 'RF', vec2(15, 60), 5),
+    target: vec2(0, 86), assignment: 'primary' as const};
+  const state = createAdvanceState({ball, fielders: [cf, rf], catchConfig: {radius: 1, maxHeight: 1.8}});
+  const next = advanceToNextEvent(state, {plan: false});
+  assert.equal(next.reason, 'catchChoice');
+  assert.deepEqual(next.state.pendingCatch!.candidates, ['cf']);
+  // 8t-t² - (5+2t) = -1, hence t=3-sqrt(5).
+  closeTo(next.time, 3 - Math.sqrt(5), 1e-7);
+  assert.ok(next.time < fielderEndTime(cf));
+  assert.equal(next.state.pendingCatch!.ballHasTouchedGround, true);
+  const caught = submitCatch(next.state, 'cf', 'catch');
+  assert.equal(caught.ballOwner, 'cf');
+  assert.equal(caught.lastCatch!.type, 'ground');
+});
+
+test('自动守备到位只登记，继续到途中接球；手动到位仍暂停', () => {
+  const ball = rollBall(vec2(0, 70), 8, 2);
+  const cf = {...autoFielder('cf', 'CF', vec2(0, 75), 2), target: vec2(0, 100)};
+  const lf = {...autoFielder('lf', 'LF', vec2(-30, 70), 5), target: vec2(-30, 71)};
+  const state = createAdvanceState({ball, fielders: [cf, lf]});
+  const next = advanceToNextEvent(state, {plan: false});
+  assert.equal(next.reason, 'catchChoice');
+  assert.ok(next.registered.some(e => e.kind === 'fielderArrived' && e.entityId === 'lf'));
+  assert.deepEqual(next.state.pendingCatch!.candidates, ['cf']);
+  const manual = advanceToNextEvent({...state, fielders: [cf, {...lf, targetKind: 'manual'}]}, {plan: false});
+  assert.equal(manual.reason, 'fielderArrived');
+  closeTo(manual.time, .2, 1e-9);
+});
+
 test('外野追球：滚地球可拦截与只能追停止点', () => {
   const ball = rollBall(vec2(0, 10), 5, 1);
   const near = autoFielder('lf', 'LF', vec2(0, 12), 5);
@@ -2929,8 +2962,8 @@ test('移动版本：两个推进入口使用相同事件身份', () => {
 
   const viaAdvance = advance(state, 10).events.find((e) => e.kind === 'fielderArrived')!;
   const viaNext = advanceToNextEvent(state);
-  assert.equal(viaNext.reason, 'fielderArrived');
-  assert.equal(viaNext.pauseEvents[0].id, viaAdvance.id, '同一移动阶段同一 id');
+  assert.equal(viaNext.reason, 'noAction');
+  assert.equal(viaNext.registered[0].id, viaAdvance.id, '自动到位只登记，同一移动阶段同一 id');
   assert.equal(viaAdvance.id, 'lf#0:m3:fielderArrived');
 });
 
@@ -3056,7 +3089,7 @@ test('分段一致性：事件与规划同刻，继续后不重复处理', () =>
     startPosition: vec2(0, 0),
     target: vec2(0, 5),
     speed: 20,
-    targetKind: 'auto',
+    targetKind: 'manual',
   });
   const state = createAdvanceState({ fielders: [f] });
 
@@ -3126,7 +3159,7 @@ test('网格初始化：事件与网格同刻暂停后该网格只执行一次',
     startPosition: vec2(0, 0),
     target: vec2(0, 5),
     speed: 20,
-    targetKind: 'auto',
+    targetKind: 'manual',
   });
   const first = advanceTo(createAdvanceState({ fielders: [f] }), 2);
   assert.ok(first.pause);
@@ -3226,7 +3259,7 @@ function heldFielder() {
     startPosition: vec2(0, 0),
     target: vec2(0, 5),
     speed: 20,
-    targetKind: 'auto',
+    targetKind: 'manual',
   });
 }
 
@@ -3515,7 +3548,8 @@ function runMovingRecovery(mode: 'continuous' | 'stepped' | 'paused'): RecoveryR
       state = resumeSimulation(check.state);
     }
 
-    const target = mode === 'stepped' ? state.time + 0.3 : 80;
+    const target = mode === 'stepped' ? state.time + 0.3
+      : mode === 'paused' && pausedAt === null && drop !== null ? drop + 1.5 : 80;
     const result = advanceTo(state, Math.min(target, 80));
 
     if (result.pause && result.pause.reason !== 'paused') {

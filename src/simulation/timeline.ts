@@ -1,4 +1,3 @@
-import {isSecondBaseFly,hasInfieldTeamPlan} from './tactics';
 import {runnerTimeAtProgress} from './advance';
 // 推进到下一事件（docs/SIMULATION.md §4）
 //
@@ -10,8 +9,8 @@ import {runnerTimeAtProgress} from './advance';
 // 全局排序比较器按严格时刻，不在比较器里做模糊相等判断。
 //
 // 事件分类：
-//   · pause：边界、接球机会、球停止、跑者到垒、守备到位；
-//   · register：触地 —— 只登记，继续推进。
+//   · pause：边界、接球机会、球停止、手动跑者到垒、手动守备到位；
+//   · register：触地、自动跑者/守备到位 —— 只登记，继续推进。
 // 没有可推进事件时返回 reason='noAction'，不会无限循环。
 
 import {
@@ -350,7 +349,7 @@ export function collectCandidates(state: AdvanceState): Candidate[] {
     if (outIds.has(runner.id)) continue;
     candidates.push({
       event: makeEvent(runner.id, runner.commandId, 'runnerArrived', runnerEndTime(runner)),
-      pause: !state.throw,
+      pause: !state.throw && (!state.autoRun || state.autoRun.manualIds.includes(runner.id)),
     });
   }
   for (const runner of state.runners) {
@@ -384,8 +383,9 @@ export function collectCandidates(state: AdvanceState): Candidate[] {
         kind: 'fielderArrived',
         time: fielderEndTime(fielder),
       },
-      // 原地不动的守备只登记，不打断推进；传球参与者到位也不打断（传球完成才暂停）。
-      pause: !(fielder.targetKind==='auto' && !state.ballOwner && (isSecondBaseFly(state)||hasInfieldTeamPlan(state))) && fielderHasToMove(fielder) && !state.throw && !state.rules?.chaseRunnerId && state.rules?.mode!=='pickoff' && !(fielder.targetKind==='auto'&&fielder.assignment==='primary'&&['P','C','1B','2B','3B','SS'].includes(fielder.position??'')&&!state.ballOwner),
+      // 自动到位只登记，继续按共享网格规划；不能把内部目标更新变成用户决策点。
+      // 手工跑位仍保留到位暂停，传球期间统一等接收完成。
+      pause: fielder.targetKind !== 'auto' && fielderHasToMove(fielder) && !state.throw && !state.rules?.chaseRunnerId && state.rules?.mode !== 'pickoff',
     });
   }
 

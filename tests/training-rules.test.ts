@@ -17,6 +17,7 @@ import {trainingThrowConfig,DEFAULT_SIM_CONFIG,createSimConfig,positionThrowSpee
 import {compareArrival} from '../src/simulation/arrival';
 import {createAdvanceState,advance,resumeSimulation} from '../src/simulation/advance';
 import {advanceToNextEvent} from '../src/simulation/timeline';
+import {advanceTo} from '../src/simulation/drive';
 import {runnerProgressAt,runnerSpeedAt,runnerEndTime,runnerTimeAtProgress} from '../src/simulation/advance';
 import {basesOnPath} from '../src/simulation/pathBases';
 import {runPreset,runTimeAt,runDistanceAt} from '../src/simulation/runMotion';
@@ -729,6 +730,24 @@ test('自动跑垒决策：远处持球可多进一垒，球已守二则留垒�
  let s=automaticAtFirst();s={...s,throwConfig:trainingThrowConfig(s.throwConfig)};const run=planAutomaticRunners(s);assert.equal(run.runners[0].command,'run');assert.match(run.autoRun!.reasons.batter,/自动进垒/);assert.deepEqual(runnerPositionAt(run.runners[0],0),runnerPositionAt(s.runners[0],0));
  const hold=planAutomaticRunners(automaticAtFirst('2B'));assert.equal(hold.runners[0].command,'hold');assert.match(hold.autoRun!.reasons.batter,/留垒/);
  const b=baseCoordinates(s.field),occupied={...s,runners:[...s.runners,createRunnerBody({id:'runner1',path:linePath(b.second,b.third),startTime:0,speed:6,command:'hold'})],autoRun:{...s.autoRun,manualIds:['runner1']}};assert.match(planAutomaticRunners(occupied).autoRun!.reasons.batter,/有人/);
+});
+
+test('自动到一垒不打断时钟，下一网格评估二垒；手动到垒仍暂停',()=>{
+ const initial=automaticAtFirst(),bases=baseCoordinates(initial.field);
+ const path=linePath(bases.home,bases.first);
+ const batter=createRunnerBody({id:'batter',path,startProgress:path.length-.6,speed:6});
+ const state={...initial,runners:[batter],throwConfig:trainingThrowConfig(initial.throwConfig)};
+ const whole=advanceTo(state,.51);
+ assert.equal(whole.pause,null);
+ assert.ok(whole.registered.some(e=>e.kind==='runnerArrived'&&e.entityId==='batter'));
+ assert.ok(distance(runnerPositionAt(whole.state.runners[0],.51),bases.first)>0.01);
+ assert.match(whole.state.autoRun!.reasons.batter,/自动进垒|继续|连续/);
+ let parts=state;for(const t of [.1,.2,.3,.4,.51])parts=advanceTo(parts,t).state;
+ // Paths contain newly constructed sampling functions; compare data and sampled geometry.
+ assert.deepEqual(JSON.parse(JSON.stringify(parts)),JSON.parse(JSON.stringify(whole.state)));
+ for(const t of [.25,.4,.51,1,2])assert.deepEqual(runnerPositionAt(parts.runners[0],t),runnerPositionAt(whole.state.runners[0],t));
+ const manual=advanceTo({...state,autoRun:{...state.autoRun,manualIds:['batter']}},.51);
+ assert.equal(manual.pause?.reason,'runnerArrived');
 });
 test('自动跑垒手动接管/恢复：暂停不评估，用户停下不会被网格覆盖，恢复自动可继续',()=>{
  let s=automaticSession();s=applyScenarioCommand(s,{kind:'hold',runnerId:'batter'});assert.ok(s.state.autoRun!.manualIds.includes('batter'));const manual=s.state.runners[0];s=readGo(s,.75);assert.deepEqual(s.state.runners[0],manual);assert.deepEqual(planAutomaticRunners(s.state),s.state);
