@@ -2,7 +2,41 @@ import {basesOnPath} from './pathBases';
 import {baseCoordinates,distance,type Vec2} from '../domain/geometry';
 import {fielderPositionAt,runnerPositionAt,rollbackAt,type AdvanceState} from './advance';
 import {throwOwnerAt} from './throw';
+import {
+  clearRundown,
+  consumeRundownTravel,
+  ensureRundownState,
+  rundownEnds,
+  rundownReadyPoint,
+} from './rundown';
 export type RuleBase='home'|'first'|'second'|'third';
+/** 夹杀端点职责：base 稳定到本次夹杀结束，接替者沿用同一端。 */
+export interface RundownRole {
+  readonly base: RuleBase;
+  readonly slot: 'ready' | 'reserve';
+  readonly order: number;
+}
+export interface RundownTurnState {
+  /** +1 朝前位垒，-1 朝后位垒。 */
+  readonly direction: 1 | -1;
+  readonly at: number;
+  /** 本次/累计转身等待的绝对结束时刻；hold/resume 也保留未完成等待。 */
+  readonly waitUntil?: number;
+}
+export interface RundownTrace {
+  readonly x: number;
+  readonly y: number;
+  readonly time: number;
+}
+/** 自动夹杀每次真正下达的传球记录；有界，供复盘/读档，不在渲染帧写。 */
+export interface AutoRundownLogEntry {
+  readonly time: number;
+  readonly kind: 'throw';
+  readonly throwerId: string;
+  readonly receiverId: string;
+  readonly endpoint: RuleBase;
+  readonly reason: string;
+}
 export interface RulesState {
   enabled:boolean;
   mode:'hit'|'steal'|'pickoff';
@@ -14,6 +48,20 @@ export interface RulesState {
   caughtAir:boolean;
   chaseRunnerId:string|null;
   rundownRotations?: Record<string,{base:RuleBase;exit:Vec2;phase:'exit'|'cover';releaseTime:number}>;
+  /** 明确区分初始 P 牵制传球与真正开始的夹杀；旧档可缺省。 */
+  rundownStarted?: boolean;
+  /** 新局面默认自动夹杀防守；旧档缺省表示人工传球语义。 */
+  autoRundown?: boolean;
+  /** 用户主动接管后本次夹杀不再自动抢改；恢复自动时清除。 */
+  rundownManual?: boolean;
+  /** 自动传球记录（每次真实下达一条，最多保留 50 条）。 */
+  autoRundownLog?: readonly AutoRundownLogEntry[];
+  /** 端点职责（按 position/接替角色初始化，整次夹杀稳定）。旧档可缺省。 */
+  rundownRoles?: Record<string,RundownRole>;
+  /** 跑者上一次真实方向与时刻，用于只在反转时扣体力/加延迟。 */
+  rundownTurn?: Record<string,RundownTurnState>;
+  /** 上一次共享网格上的实际位置，按真实弧长消耗体力（与渲染帧无关）。 */
+  rundownTrace?: Record<string,RundownTrace>;
   pendingOut:{runnerId:string;reason:'force'|'tag';fielderId:string}|null;
 }
 export const TAG_REACH=.35;
@@ -39,12 +87,10 @@ export function settleRules(state:AdvanceState):AdvanceState {
  const chased=state.runners.find(r=>r.id===rules.chaseRunnerId);
  const safe=chased && order.filter(base=>base!=='home').some(base=>distance(runnerPositionAt(chased,state.time),bases[base])<=1e-6 && (!forceTarget(state,chased.id)||forceTarget(state,chased.id)===base));
  const stopped=Boolean(rules.chaseRunnerId && (!chased||safe));
- const fielders=stopped?state.fielders.map(f=>{
-  if(state.throw&&(f.id===state.throw.throwerId||f.id===state.throw.receiverId))return f;
-  const shouldStop=f.id===state.ballOwner||(f.targetKind==='auto'&&(f.reason?.startsWith('夹杀')||f.reason==='持球追击'));
-  return shouldStop?{...f,startPosition:fielderPositionAt(f,state.time),startTime:state.time,target:fielderPositionAt(f,state.time),movementRevision:f.movementRevision+1}:f;
- }):state.fielders;
- return {...state,fielders,rules:{...rules,chaseRunnerId:stopped?null:rules.chaseRunnerId,completedForces:[...completed],retouch}};
+ const settled={...state,rules:{...rules,completedForces:[...completed],retouch}};
+ // 安全回/进垒后必须同时清理两端轮转与旧追击目标，不能留下上一段的接替路线。
+ if(stopped)return clearRundown(settled,chased?.id);
+ return settled;
 }
 // Continuous contact search using a Lipschitz bound; subdivision does not depend on render frames.
 function firstContact(fn:(t:number)=>number,a:number,b:number,L:number):number|null {
@@ -70,38 +116,80 @@ export function findRuleOut(state:AdvanceState,end:number):{time:number;runnerId
  return best;
 }
 export function planRundown(state:AdvanceState,time:number):AdvanceState {
- const rules=state.rules;if(!rules?.enabled||!rules.chaseRunnerId)return state;
- const runner=state.runners.find(r=>r.id===rules.chaseRunnerId);if(!runner||(!state.ballOwner&&!state.throw))return state;
- const bases=baseCoordinates(state.field);const origin=rules.origins[runner.id];
- const back=origin==='second'?'second':'first',front=back==='first'?'second':'third';
- const endpoints:Record<string,Vec2>=back==='first'?{'1B':bases.first,'2B':bases.second,P:bases.first,SS:bases.second,RF:bases.first,CF:bases.second}:{SS:bases.second,'3B':bases.third,'2B':bases.second,P:bases.third,CF:bases.second,LF:bases.third};
- const rotations={...rules.rundownRotations};
- const dx=(bases[front].x-bases[back].x)/state.field.baseDistance,dy=(bases[front].y-bases[back].y)/state.field.baseDistance;
- const side={x:-dy,y:dx}; // 一二/二三垒均采用内场一侧的独立接替通道。
- for(const [id,rotation] of Object.entries(rotations))endpoints[id]=bases[rotation.base];
- const ready=new Set<string>();
- if(rules.rundownRotations)for(const base of [back,front] as const){
-  const candidates=state.fielders.filter(f=>f.targetKind!=='manual'&&f.id!==state.ballOwner&&f.id!==state.throw?.throwerId&& !['LF','CF','RF'].includes(f.position??'')&&endpoints[f.id]===bases[base]&&(!rotations[f.id]||rotations[f.id].phase==='cover'));
-  candidates.sort((a,b)=>distance(fielderPositionAt(a,time),bases[base])-distance(fielderPositionAt(b,time),bases[base]));
-  if(candidates[0])ready.add(candidates[0].id);
- }
+ const chaseId=state.rules?.chaseRunnerId??null;
+ const ensured=ensureRundownState({...state,time},chaseId??undefined);
+ // 手动跑者（未启用自动跑垒）也按实际位移消耗；同一网格重复调用不会重复扣。
+ const initial=chaseId?consumeRundownTravel(ensured,chaseId,time):ensured;
+ const rules=initial.rules;if(!rules?.enabled||!rules.chaseRunnerId)return state;
+ const runner=initial.runners.find(r=>r.id===rules.chaseRunnerId);if(!runner||(!initial.ballOwner&&!initial.throw))return initial;
+ const bases=baseCoordinates(initial.field);
+ const ends=rundownEnds(initial,runner.id);
+ const roles={...(rules.rundownRoles??{})};
+ const rotations={...(rules.rundownRotations??{})};
  const runnerPoint=runnerPositionAt(runner,time);
- const fielders=state.fielders.map(f=>{
-  // 接球队员保持已承诺的接球路线；出手者必须完成转身和出手后才可补位。
-  if(state.throw && (f.id===state.throw.receiverId || (f.id===state.throw.throwerId && time < state.throw.plan.releaseTime)))return f;
-  if(f.targetKind==='manual' && f.id!==state.ballOwner)return f;
-  const current=fielderPositionAt(f,time);let target=endpoints[f.id];let reason='夹杀接替';
-  if(!state.throw && f.id===state.ballOwner){target=runnerPoint;reason='持球追击';}
-  else if(rotations[f.id] && time>=rotations[f.id].releaseTime){
-   let rotation=rotations[f.id];
-   if(rotation.phase==='exit'&&distance(current,rotation.exit)<.05)rotations[f.id]=rotation={...rotation,phase:'cover'};
-   const bag=bases[rotation.base];
-   const sign=(rotation.exit.x-bases[back].x)*side.x+(rotation.exit.y-bases[back].y)*side.y<0?-1:1;
-   target=rotation.phase==='exit'?rotation.exit:{x:bag.x+side.x*2*sign,y:bag.y+side.y*2*sign};
-   reason=rotation.phase==='exit'?'夹杀退出通道':'夹杀轮转接替';
+ const throwerId=initial.throw?.throwerId??null;
+ const receiverId=initial.throw?.receiverId??null;
+ // 每端按“接球者/实际已准备者优先，否则最近可接替者”确定 ready；另一人排后方且不重叠。
+ const ready=new Set<string>();
+ const slots=new Map<string,number>();
+ for(const base of [ends.back,ends.front] as const){
+  const point=rundownReadyPoint(initial,base,0);
+  const roleFielders=initial.fielders.filter(f=>f.targetKind!=='manual'&&roles[f.id]?.base===base&&!['LF','CF','RF'].includes(f.position??''));
+  // 当前传球的接球者保留本端 ready；他未到时也先占住 slot 0，其他人排后方。
+  const receiver=initial.throw?roleFielders.find(f=>f.id===receiverId):undefined;
+  // 轮转返回者尚未完成退出/回位，不能占 ready；否则不同分段会在 P/1B 之间翻转。
+  const candidates=roleFielders.filter(f=>f.id!==initial.ballOwner&&f.id!==receiverId&&
+    rotations[f.id]===undefined&&!(f.id===throwerId&&time<initial.throw!.plan.releaseTime));
+  candidates.sort((a,b)=>{
+    const delta=distance(fielderPositionAt(a,time),point)-distance(fielderPositionAt(b,time),point);
+    return Math.abs(delta)>1e-6?delta:(a.id<b.id?-1:1);
+  });
+  const chosen=receiver
+    ??candidates.find(f=>distance(fielderPositionAt(f,time),point)<=2.5)
+    ??candidates.find(f=>roles[f.id].slot==='ready'&&rotations[f.id]===undefined&&distance(fielderPositionAt(f,time),point)<=12)
+    ??candidates[0];
+  let reserve=0;
+  for(const f of roleFielders){
+   if(f.id===chosen?.id){ready.add(f.id);slots.set(f.id,0);roles[f.id]={...roles[f.id],slot:'ready'};continue;}
+   reserve+=1;slots.set(f.id,reserve);roles[f.id]={...roles[f.id],slot:'reserve'};
   }
-  else if(target){const backup=!ready.has(f.id)&&(['P','RF','CF','LF'].includes(f.id)||(back==='first'?f.id==='SS':f.id==='2B'));if(backup){const other=distance(target,bases[back])<1?bases[front]:bases[back];const d=distance(target,other);const offset=['RF','CF','LF'].includes(f.id)?24:8;target={x:target.x+offset*(target.x-other.x)/d,y:target.y+offset*(target.y-other.y)/d};reason='夹杀后方保护';}}
+ }
+ const fielders=initial.fielders.map(f=>{
+  // 接球队员保持已承诺的接球路线；出手者必须完成转身和出手后才可补位。
+  if(initial.throw && (f.id===receiverId || (f.id===throwerId && time<initial.throw.plan.releaseTime)))return f;
+  if(f.targetKind==='manual' && f.id!==initial.ballOwner)return f;
+  const current=fielderPositionAt(f,time);
+  const role=roles[f.id];
+  let target:Vec2|null=null;
+  let reason='夹杀接替';
+  if(!initial.throw && f.id===initial.ballOwner){
+   target=runnerPoint;reason='持球追击';
+  }else if(rotations[f.id] && time>=rotations[f.id].releaseTime){
+   let rotation=rotations[f.id];
+   if(rotation.phase==='exit'&&distance(current,rotation.exit)<.05)rotation={...rotation,phase:'cover'};
+   const slot=slots.get(f.id)??(roles[f.id]?.slot==='ready'?0:1);
+   target=rotation.phase==='exit'?rotation.exit:rundownReadyPoint(initial,rotation.base,slot);
+   reason=rotation.phase==='exit'?'夹杀退出通道':'夹杀轮转接替';
+   if(rotation.phase==='cover'&&distance(current,target)<.06)delete rotations[f.id];
+   else rotations[f.id]=rotation;
+  }else if(role){
+   const slot=slots.get(f.id)??(ready.has(f.id)?0:1);
+   target=rundownReadyPoint(initial,role.base,slot);
+   reason=ready.has(f.id)?'夹杀接替':'夹杀后方保护';
+  }else if(['LF','CF','RF'].includes(f.position??'')){
+   // 外野只保持纵深，不加入内场端点轮转。
+   target=current;reason='夹杀纵深保护';
+  }else if(f.position==='3B'){
+   target=bases.third;reason='守三垒';
+  }else if(f.position==='1B'){
+   target=bases.first;reason='守一垒';
+  }else if(f.position==='C'){
+   target=bases.home;reason='守本垒';
+  }else{
+   target=current;reason='夹杀后方保护';
+  }
   if(!target||distance(f.target,target)<.01)return f;
   return {...f,startPosition:current,startTime:time,target,targetKind:'auto' as const,assignment:'backup' as const,reason,movementRevision:f.movementRevision+1};
- });return {...state,fielders,rules:{...rules,...(rules.rundownRotations?{rundownRotations:rotations}:{})}};
+ });
+ return {...initial,fielders,rules:{...rules,rundownRoles:roles,rundownRotations:Object.keys(rotations).length?rotations:undefined}};
 }

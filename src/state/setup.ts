@@ -22,7 +22,7 @@ import {
   type FielderBody,
 } from '../simulation/advance';
 import { linePath, twoBagPath } from '../simulation/path';
-import { clampRollToField, createFlyingBall } from '../simulation/ball';
+import { ballStateAt, ballStopTime, clampRollToField, createFlyingBall, firstBallBoundary } from '../simulation/ball';
 import { createGroundBall } from '../simulation/ball';
 import { buildGroundRoll } from '../simulation/motion';
 import { startPitchAtPause } from '../simulation/pitch';
@@ -67,6 +67,8 @@ export interface HitSetup {
 
 export interface SetupState {
   readonly autoRunning?: boolean;
+  /** 自动夹杀防守：与自动跑垒独立；旧准备缺省按人工传球。 */
+  readonly autoRundown?: boolean;
   readonly fakeReadDelay?: number;
   readonly defensePreset?: DefensePreset;
   readonly automaticOuts?: boolean;
@@ -93,6 +95,7 @@ export function makeSetup(overrides: Partial<SetupState> = {}): SetupState {
   const defaults: SetupState = {
     name: '新情景',
     mode: 'hit',
+    autoRundown: true,
     outs: 0,
     strikes: 0,
     config: cloneConfig(DEFAULT_SIM_CONFIG),
@@ -173,6 +176,7 @@ export function validateSetup(setup: SetupState): void {
     throw new RangeError('情景名不能为空');
   }
   if(setup.autoRunning!==undefined&&typeof setup.autoRunning!=='boolean')throw new RangeError('自动跑垒开关非法');
+  if(setup.autoRundown!==undefined&&typeof setup.autoRundown!=='boolean')throw new RangeError('自动夹杀开关非法');
   if(setup.autoRunning&&!setup.automaticOuts)throw new RangeError('自动跑垒需要开启规则辅助判定');
   if(setup.automaticOuts !== undefined && typeof setup.automaticOuts !== 'boolean')throw new RangeError('自动判定开关非法');
   if(setup.pitcherHand!==undefined&&!['left','right'].includes(setup.pitcherHand))throw new RangeError('投手投球手非法');
@@ -242,7 +246,7 @@ export function validateSetup(setup: SetupState): void {
   finite(hit.dragK, 'hit.dragK');
   if (!(hit.speed > 0 && hit.speed <= 50)) throw new RangeError('hit.speed 超出 0–50 m/s');
   if (hit.horizontalAngle < -Math.PI / 4 || hit.horizontalAngle > Math.PI / 4) throw new RangeError('hit.horizontalAngle 超出 ±45°');
-  if (hit.launchAngle < 0 || hit.launchAngle > (85 * Math.PI) / 180) throw new RangeError('hit.launchAngle 超出 0–85°');
+  if (hit.launchAngle < -Math.PI / 6 || hit.launchAngle > (85 * Math.PI) / 180) throw new RangeError('hit.launchAngle 超出 -30–85°');
   if (hit.contactHeight < 0.1 || hit.contactHeight > 2) throw new RangeError('hit.contactHeight 超出 0.1–2 m');
   if (hit.dragK < 0 || hit.dragK > 0.03) throw new RangeError('hit.dragK 超出 0–0.03');
   validateSimConfig(setup.config);
@@ -275,10 +279,26 @@ export function previewHit(setup: SetupState): {
   readonly flight: { samples: readonly { time: number; position: Vec2 & { z: number } }[]; duration: number } | null;
   readonly landing: Vec2 | null;
   readonly roll: { start: Vec2; rest: Vec2; distance: number; duration: number } | null;
+  /** 同一球模型的完整采样：首次飞行 → 弹跳 → 滚动停止。 */
+  readonly trajectory: readonly { time: number; position: Vec2 & { z: number } }[];
+  readonly stop: Vec2 | null;
+  /** 轨迹到达球场边界（首段直接越墙或落地后弹出）。 */
+  readonly boundary: boolean;
 } {
   validateSetup(setup);
   const ball = buildHitBall(setup);
   const previewRoll = clampRollToField(ball.roll, setup.config.field);
+  const stopTime = ballStopTime(ball);
+  const boundary = firstBallBoundary(ball, setup.config.field);
+  const clipTime = boundary ? Math.min(boundary.time, stopTime) : stopTime;
+  const trajectory: { time: number; position: Vec2 & { z: number } }[] = [];
+  const step = 1 / 60;
+  for (let time = 0; time < clipTime - 1e-9 && trajectory.length < 4000; time += step) {
+    const sample = ballStateAt(ball, time);
+    trajectory.push({ time, position: { x: sample.position.x, y: sample.position.y, z: sample.height } });
+  }
+  const final = boundary ? ballStateAt(ball, clipTime) : ballStateAt(ball, stopTime);
+  trajectory.push({ time: clipTime, position: { x: final.position.x, y: final.position.y, z: final.height } });
   return {
     flight: ball.flight
       ? {
@@ -300,6 +320,9 @@ export function previewHit(setup: SetupState): {
           duration: previewRoll.duration,
         }
       : null,
+    trajectory,
+    stop: { x: final.position.x, y: final.position.y },
+    boundary: boundary !== null,
   };
 }
 
@@ -326,6 +349,7 @@ export function prepareScenario(
     throwConfig: synced.throw,
     pitchConfig: synced.steal,
     catchConfig: synced.catch,
+    ...(synced.rundown ? {rundownConfig: synced.rundown} : {}),
     curveBandwidth: synced.movement.curveBandwidth,
     ball: buildHitOrPitchBall(setup, synced),
     ballOwner: setup.mode === 'hit' ? null : 'P',
@@ -799,6 +823,12 @@ function buildHitBall(setup: SetupState) {
       speedRetention: setup.config.ground.speedRetention,
       infieldDecel: setup.config.ground.infieldDecel,
       outfieldDecel: setup.config.ground.outfieldDecel,
+      ...(setup.config.ground.maxBounces !== undefined ? { maxBounces: setup.config.ground.maxBounces } : {}),
+      ...(setup.config.ground.infieldBounceRestitution !== undefined ? { infieldBounceRestitution: setup.config.ground.infieldBounceRestitution } : {}),
+      ...(setup.config.ground.outfieldBounceRestitution !== undefined ? { outfieldBounceRestitution: setup.config.ground.outfieldBounceRestitution } : {}),
+      ...(setup.config.ground.infieldBounceRetention !== undefined ? { infieldBounceRetention: setup.config.ground.infieldBounceRetention } : {}),
+      ...(setup.config.ground.outfieldBounceRetention !== undefined ? { outfieldBounceRetention: setup.config.ground.outfieldBounceRetention } : {}),
+      ...(setup.config.ground.minBounceVerticalSpeed !== undefined ? { minBounceVerticalSpeed: setup.config.ground.minBounceVerticalSpeed } : {}),
     },
   });
 }
@@ -859,7 +889,7 @@ function initialRules(setup:SetupState):RulesState {
  const origins:Record<string,RuleBase>={},forces:Record<string,RuleBase>={},flyPlans:RulesState['flyPlans']={};
  if(setup.mode==='hit')origins.batter='home';setup.runners.forEach((r,i)=>{origins['runner'+(i+1)]=r.originBase;flyPlans['runner'+(i+1)]=r.flyPlan??'advance';});
  if(setup.mode==='hit'){forces.batter='first';let linked=true;for(const base of ['first','second','third'] as const){const id=Object.keys(origins).find(id=>origins[id]===base);if(!id)linked=false;if(id&&linked)forces[id]=nextBaseName(base);}}
- return {enabled:true,mode:setup.mode,origins,forces,flyPlans,completedForces:[],retouch:{},caughtAir:false,chaseRunnerId:setup.mode==='pickoff'?'runner1':null,pendingOut:null};
+ return {enabled:true,mode:setup.mode,origins,forces,flyPlans,completedForces:[],retouch:{},caughtAir:false,chaseRunnerId:setup.mode==='pickoff'?'runner1':null,autoRundown:setup.autoRundown===true,rundownManual:false,pendingOut:null};
 }
 export function startPickoff(prepared:ReturnType<typeof createAdvanceState>,setup:SetupState){
  const base=setup.runners[0].originBase;let state=prepared;const reaction=setup.pickoffReaction??'return';

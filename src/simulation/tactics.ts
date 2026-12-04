@@ -64,6 +64,13 @@ export function predictedHandlingPoint(state: AdvanceState): HandlingPoint | nul
   const ball = state.ball;
   if (!ball || state.ballOwner) return null;
 
+  // 漏接恢复：处理者直接追这记球的实际停止点（仍按速度移动、按真实接触取球），
+  // 不用“任何守备最早可达点”冒充当前处理者的拦截点。
+  if (state.recovery) {
+    const stopTime = ballStopTime(ball);
+    return { point: ballStateAt(ball, stopTime).position, ballTime: stopTime, kind: 'ground' };
+  }
+
   const touchdown = ballTouchdownTime(ball);
   if (ball.flight && state.time < touchdown) {
     const landing = ball.flight.landing;
@@ -88,11 +95,14 @@ export function predictedHandlingPoint(state: AdvanceState): HandlingPoint | nul
 
   const fielders = eligibleAuto(state);
   for (let time = now + INTERCEPT_STEP; time <= stopTime; time += INTERCEPT_STEP) {
-    const point = ballStateAt(groundBall, time).position;
+    const sample = ballStateAt(groundBall, time);
+    // 弹跳高于可接高度时不是可拦截点；等它落到可接高度再比较。
+    if (sample.height > state.catchConfig.maxHeight + 1e-9) continue;
+    const point = sample.position;
     const reachable = fielders.some(
       (fielder) => travelTime(fielder, point, now) <= time - now + 1e-9,
     );
-    if (reachable) return { point, ballTime: time, kind: 'ground' };
+    if (reachable) return { point, ballTime: time, kind: sample.height > 1e-6 ? 'fly' : 'ground' };
   }
   return { point: ballStateAt(groundBall, stopTime).position, ballTime: stopTime, kind: 'ground' };
 }
@@ -165,15 +175,39 @@ export function planFielders(state: AdvanceState, atTime = state.time): AdvanceS
 
   const shallow = Math.hypot(handling.point.x, handling.point.y) <= state.field.infieldRadius;
   const infieldCanHandle = state.fielders.some(f => !isOutfieldPosition(f.position) && !state.excludedCatch.includes(f.id) && distance(fielderPositionAt(f, atTime), handling.point) <= state.catchConfig.radius);
-  if (shallow && infieldCanHandle && !state.recovery) primary = null;
+  // 地滚球：内野手在途中可先于外野手接触时，内野手主接；不要求先跑到最终停止点。
+  // 比较的是到“可拦截点”的实际到达时刻（handleTime），不是各自终点距离。
+  const innerRanked = eligibleAuto(state)
+    .filter(isInfielder)
+    .filter((fielder) => !buntActive(state) || ['P', 'C', '1B', '3B'].includes(fielder.position!))
+    .map((f) => ({ f, time: handleTime(f, handling, atTime) }))
+    .sort((a, b) => (a.time !== b.time ? a.time - b.time : a.f.id.localeCompare(b.f.id)));
+  const bestInner = innerRanked.filter((item) => item.time < 1e6)[0] ?? null;
+  const bestOuter = scored[0] ?? null;
+  const bouncedOrGround =
+    handling.kind === 'ground' ||
+    (state.ball !== null && atTime >= ballTouchdownTime(state.ball) - 1e-9);
+  const groundIntercept =
+    bouncedOrGround &&
+    !buntActive(state) &&
+    !state.recovery &&
+    !state.primaryOverride &&
+    bestInner !== null &&
+    (bestOuter === null || bestInner.time <= bestOuter.time + 1e-9);
+  if ((shallow || groundIntercept) && infieldCanHandle && !state.recovery) primary = null;
   let innerPrimary:FielderBody|null=null;
-  if(shallow&&!state.recovery&&!state.primaryOverride){
-    const ranked=eligibleAuto(state).filter(isInfielder).filter(f=>!buntActive(state)||['P','C','1B','3B'].includes(f.position!)).map(f=>({f,time:handleTime(f,handling,atTime)})).sort((a,b)=>a.time-b.time||a.f.id.localeCompare(b.f.id));
-    const previous=ranked.find(item=>item.f.assignment==='primary'&&item.time<1e6);
-    const protectThird=buntActive(state)&&!wheelActive(state)&&state.buntDefense!.outs<2&&state.buntDefense!.occupied.includes('second');
-    const pitcher=ranked.find(item=>item.f.position==='P'&&item.time<1e6);
-    const best=protectThird&&ranked[0]?.f.position==='3B'&&pitcher?pitcher:previous??ranked[0];
-    if(best&&(!primary||best.time<=handleTime(primary,handling,atTime))){innerPrimary=best.f;primary=null;}
+  if ((shallow || groundIntercept) && !state.recovery && !state.primaryOverride){
+    if (groundIntercept && bestInner) {
+      innerPrimary = bestInner.f;
+      primary = null;
+    } else {
+      const ranked=innerRanked.filter(item=>!buntActive(state)||['P','C','1B','3B'].includes(item.f.position!));
+      const previous=ranked.find(item=>item.f.assignment==='primary');
+      const protectThird=buntActive(state)&&!wheelActive(state)&&state.buntDefense!.outs<2&&state.buntDefense!.occupied.includes('second');
+      const pitcher=ranked.find(item=>item.f.position==='P');
+      const best=protectThird&&ranked[0]?.f.position==='3B'&&pitcher?pitcher:previous??ranked[0];
+      if(best&&(!primary||best.time<=handleTime(primary,handling,atTime))){innerPrimary=best.f;primary=null;}
+    }
   }
   let protectorId: string | null = null;
   if (primary && !state.recovery) {
@@ -196,10 +230,15 @@ export function planFielders(state: AdvanceState, atTime = state.time): AdvanceS
   let teamPlan = buntDefenseTasks(teamState,handling,innerPrimary);
   if(!teamPlan.size)teamPlan = secondBaseFlyDefense(teamState, handling, innerPrimary ?? primary);
   if (!teamPlan.size) teamPlan = infieldTeamDefense(teamState, handling, innerPrimary);
-  if (!shallow && !state.recovery) teamPlan = outfieldThreatTasks(teamState, handling.point, primary?.id ?? null, protectorId);
+  // 内野手已主接地滚球时，不再套用外野回传预案（那会把 2B 拉回二垒、让 RF 接）。
+  if (!shallow && !state.recovery && !innerPrimary) teamPlan = outfieldThreatTasks(teamState, handling.point, primary?.id ?? null, protectorId);
   let updates = 0;
   const bases = baseCoordinates(state.field);
   const fielders = state.fielders.map((fielder) => {
+    // 已实际接触/控球：拾球者锁定在原位完成收稳，网格重规划不得再让他追球。
+    if (state.recovery?.contactAt !== undefined && fielder.id === state.recovery.handlerId) {
+      return fielder;
+    }
     // 传球参与者的既定动作由指令锁定，自动规划不得覆盖
     if (state.throw && (fielder.id === state.throw.throwerId || fielder.id === state.throw.receiverId)) {
       return fielder;
@@ -237,7 +276,7 @@ export function planFielders(state: AdvanceState, atTime = state.time): AdvanceS
       return {...fielder,assignment,reason,...(changed?{startPosition:point,startTime:atTime,target,movementRevision:fielder.movementRevision+1}:{})};
     }
     // A former shallow-ball chaser must not retain a stale pursuit target after the ball passes through.
-    if(isInfielder(fielder)&&fielder.targetKind==='auto'&&!state.recovery&&!shallow&&(fielder.assignment==='primary'||fielder.reason==='protect:near')&&!['2B','SS'].includes(fielder.position!)){
+    if(isInfielder(fielder)&&fielder.targetKind==='auto'&&!state.recovery&&!shallow&&fielder.id!==innerPrimary?.id&&(fielder.assignment==='primary'||fielder.reason==='protect:near')&&!['2B','SS'].includes(fielder.position!)){
       const point=fielderPositionAt(fielder,atTime);updates++;return {...fielder,startPosition:point,startTime:atTime,target:point,assignment:'none' as const,reason:'hold:infield',movementRevision:fielder.movementRevision+1};
     }
     if (
@@ -407,7 +446,7 @@ function secondBaseFlyDefense(state: AdvanceState, handling: HandlingPoint, prim
 function infieldTeamDefense(state: AdvanceState, handling: HandlingPoint, primary: FielderBody | null) {
   type Task = Pick<FielderBody, 'target' | 'assignment' | 'reason'>;
   const tasks = new Map<string, Task>();
-  if (!primary || state.recovery || Math.hypot(handling.point.x,handling.point.y)>state.field.infieldRadius) return tasks;
+  if (!primary || state.recovery || (!isInfielder(primary) && Math.hypot(handling.point.x,handling.point.y)>state.field.infieldRadius)) return tasks;
   const bases = baseCoordinates(state.field);
   const used = new Set([primary.id]);
   const get = (position: PositionId) => state.fielders.find(f=>f.position===position);
@@ -544,6 +583,9 @@ export function setPrimaryOverride(state: AdvanceState, fielderId: string | null
 /** 恢复期间更换处理者：不重置已累计的延迟。 */
 export function setRecoveryHandler(state: AdvanceState, fielderId: string): AdvanceState {
   if (!state.recovery) throw new RangeError('当前没有外野恢复状态');
+  if (state.recovery.contactAt !== undefined) {
+    throw new RangeError('已实际接触/控球，拾球者锁定到拾球完成；不能再切换处理者');
+  }
   const fielder = state.fielders.find((item) => item.id === fielderId);
   if (!fielder) throw new RangeError(`找不到守备：${fielderId}`);
   return { ...state, recovery: { ...state.recovery, handlerId: fielderId } };

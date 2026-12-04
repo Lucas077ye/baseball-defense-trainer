@@ -537,7 +537,7 @@ test('配置默认值符合参数基线并拒绝越界', () => {
   closeTo(config.flight.speed, 27.777778, 1e-6, '出球 100 km/h');
   closeTo(config.throw.pitcherSpeed, 27.777778, 1e-6, '投手传球 100 km/h');
   closeTo(config.throw.otherSpeed, 16.666667, 1e-6, '其他传球 60 km/h');
-  closeTo(config.recovery.minDelay, 3, 1e-12, '漏接最低延迟');
+  closeTo(config.recovery.minDelay, 0.35, 1e-12, '漏接拾球控球时间');
   closeTo(config.catch.maxHeight, 1.8, 1e-12, '可接高度');
   closeTo(DEFAULT_SIM_CONFIG.field.baseDistance, 27.432, 1e-12, '默认 L');
 
@@ -3538,7 +3538,7 @@ function runMovingRecovery(mode: 'continuous' | 'stepped' | 'paused'): RecoveryR
   for (let guard = 0; guard < 1200; guard += 1) {
     if (state.paused) state = resumeSimulation(state);
 
-    if (mode === 'paused' && pausedAt === null && drop !== null && state.time >= drop + 1.5) {
+    if (mode === 'paused' && pausedAt === null && drop !== null && state.time >= drop + 0.2) {
       const frozen = { ...state, paused: true };
       const check = advanceTo(frozen, frozen.time + 0.5);
       assert.equal(check.pause?.reason, 'paused', '恢复中暂停确实执行');
@@ -3549,7 +3549,7 @@ function runMovingRecovery(mode: 'continuous' | 'stepped' | 'paused'): RecoveryR
     }
 
     const target = mode === 'stepped' ? state.time + 0.3
-      : mode === 'paused' && pausedAt === null && drop !== null ? drop + 1.5 : 80;
+      : mode === 'paused' && pausedAt === null && drop !== null ? drop + 0.2 : 80;
     const result = advanceTo(state, Math.min(target, 80));
 
     if (result.pause && result.pause.reason !== 'paused') {
@@ -3585,7 +3585,7 @@ function runMovingRecovery(mode: 'continuous' | 'stepped' | 'paused'): RecoveryR
 
 test('完整流程：移动中的外野恢复（处理者优先、无接球选择、三种推进一致）', () => {
   const continuous = runMovingRecovery('continuous');
-  assert.ok(continuous.completeTime >= continuous.dropTime + 3 - 1e-6, '不早于漏接后 3 秒');
+  assert.ok(continuous.completeTime > continuous.dropTime, '恢复需要真实追球时间，不是 0');
   assert.equal(continuous.owner, 'cf');
 
   const handler = continuous.state.fielders.find((f) => f.id === 'cf')!;
@@ -6515,3 +6515,8 @@ test('传二垒投手后方保护，二传一捕手补位，不瞬移且保留�
 });
 
 import './training-rules.test';
+import './play-status.test';
+import './rundown-beta31.test';
+import './rundown-beta32.test';
+import './phase-a-tactics.test';
+import './bounce-model.test';

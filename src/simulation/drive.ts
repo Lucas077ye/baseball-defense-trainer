@@ -21,6 +21,8 @@ import {findRuleOut,planRundown,settleRules} from './rules';
 import { gridTime } from './grid';
 import { planFielders } from './tactics';
 import { throwOwnerAt } from './throw';
+import { startRundown } from './rundown';
+import { autoRundownPlan } from './autoRundown';
 import type { AdvanceEvent, AdvanceState } from './advance';
 
 /** 单次 advanceTo 的迭代保护（含规划与事件交替）。 */
@@ -121,11 +123,19 @@ export function advanceTo(state: AdvanceState, untilTime: number): DriveResult {
     // 只看当前运动阶段能产生的比赛事件，不做未来规划
     current = settleRules(current);
     const next = advanceToNextEvent(current, { plan: false });
+    const limit = Math.min(grid, untilTime);
     const out=findRuleOut(current,Math.min(grid,untilTime,next.reason==='noAction'?Infinity:next.time));
     if(out){
       const event:AdvanceEvent={id:`auto:${out.runnerId}:${out.reason}:${out.time.toFixed(9)}`,kind:'autoOut',entityId:out.runnerId,commandId:current.ball?.commandId??'rules',time:out.time};
       const stopped={...withTime(consume(current,next.registered,out.time),out.time),paused:true,pauseReason:'autoOut' as const,rules:{...current.rules!,pendingOut:out}};
       return {state:stopped,registered,pause:{state:stopped,time:out.time,reason:'autoOut',pauseEvents:[event],registered:[],historical:[]},planned};
+    }
+    if (next.reason === 'recoveryContact') {
+      // 只在本次截止/网格范围内采纳接触；未来接触继续走下面的通用事件/网格流程。
+      if (next.time <= limit + TIME_EPS) {
+        current = consume(next.state, next.registered, next.time, current.reportedEvents);
+        continue;
+      }
     }
     const eventTime = next.reason === 'noAction' ? Number.POSITIVE_INFINITY : next.time;
 
@@ -170,8 +180,14 @@ function applyGrid(state: AdvanceState, epoch: number): AdvanceState {
       `applyGrid 不能把时间改到过去：grid=${time}，time=${state.time}`,
     );
   }
-  const runners=planAutomaticRunners({...state,time});
-  const planned = runners.rules?.chaseRunnerId ? planRundown(runners,time) : planFielders(runners, time);
+  let runners=planAutomaticRunners({...state,time});
+  // 自动夹杀只在新接稳/新追球且未手动接管时建立本轮；旧档 autoRundown 缺省为 false。
+  const chaseId=runners.rules?.chaseRunnerId;
+  if(chaseId&&runners.rules?.autoRundown&&!runners.rules.rundownManual&&runners.rules.rundownStarted!==true&&
+    (runners.receivedThrow||runners.lastCatch!==null)) runners=startRundown(runners,chaseId);
+  let planned = runners.rules?.chaseRunnerId ? planRundown(runners,time) : planFielders(runners, time);
+  // 自动传球必须在共享网格、planRundown 之后，暂停时不会进入这里。
+  if(planned.rules?.chaseRunnerId&&planned.rules.autoRundown&&!planned.rules.rundownManual) planned=autoRundownPlan(planned,time);
   return { ...planned, time, planEpoch: epoch, planPending: false };
 }
 

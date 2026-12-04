@@ -1,21 +1,73 @@
 import {outfieldSupportPoint} from './outfieldSupport';
 import type { PositionId } from '../types';
 import { baseCoordinates, distance, vec2, type Vec2 } from '../domain/geometry';
-import { fielderPositionAt, runnerPositionAt, type AdvanceState, type FielderBody } from './advance';
+import { fielderPositionAt, runnerPositionAt, type AdvanceState, type FielderBody, type RunnerBody } from './advance';
+import { ballStateAt, ballTouchdownTime } from './ball';
 
 type Task = Pick<FielderBody, 'target' | 'assignment' | 'reason'>;
+
+/** 换线后 path.pointAt(0) 是换线点，不再是起跑垒；优先取已走过的第一段。 */
+function runnerOrigin(runner: RunnerBody): Vec2 {
+  const chain = runner.traveledSegments.length > 0 ? runner.traveledSegments : runner.rollback;
+  return chain[0]?.path.pointAt(0) ?? runner.path.pointAt(0);
+}
+
+/** 当前活球的真实处理位置：自由球取当前点，持球时取持球者位置；未触地不算安打。 */
+function liveBallPoint(state: AdvanceState): Vec2 | null {
+  const ball = state.ball;
+  if (!ball || ball.throwPlan) return null;
+  if (state.time + 1e-9 < ballTouchdownTime(ball)) return null;
+  if (state.ballOwner) {
+    const owner = state.fielders.find((fielder) => fielder.id === state.ballOwner);
+    return owner ? fielderPositionAt(owner, state.time) : null;
+  }
+  const sample = ballStateAt(ball, state.time);
+  return sample.phase === 'stopped' ? sample.position : sample.position;
+}
+
+/**
+ * 一垒跑者在落地安打后默认威胁三垒：即使当前跑垒目标写的是二垒，
+ * 回传预案也不能机械地只补二垒。参考 runner-at-first / single-to-left：
+ * P 补三垒后方、SS 为 cutoff、2B 守二垒；本工具只做默认训练分工，不强制传球。
+ * 判定基于本垒半径内的实际处理点与活球阶段，而不是首次落点或起跑垒附近的小圆。
+ */
+function singleAdvanceToThird(state: AdvanceState, runner: RunnerBody): boolean {
+  const bases = baseCoordinates(state.field);
+  const point = liveBallPoint(state);
+  if (!point) return false;
+  if (Math.hypot(point.x, point.y) <= state.field.infieldRadius) return false;
+  if (distance(runnerOrigin(runner), bases.first) > 1) return false;
+  const current = runnerPositionAt(runner, state.time);
+  if (distance(current, bases.first) < 3) return false;
+  // 已回到一垒/二垒的返垒不再是三垒威胁；守在三垒或继续向前的跑者仍保留三垒职责。
+  if (runner.direction === -1) {
+    const target = runner.path.pointAt(runner.limitProgress);
+    if (distance(target, bases.first) < 0.5 || distance(target, bases.second) < 0.5) return false;
+  }
+  return true;
+}
 
 /** Training intent, not an automatic throw decision. Only active forward routes count. */
 export function outfieldReturnBase(state: AdvanceState): 'second' | 'third' | 'home' {
   const bases = baseCoordinates(state.field);
   let result: 'second' | 'third' | 'home' = 'second';
+  let firstToThird = false;
+  // 先判断一垒起跑的三垒威胁：跑者停在二垒后职责仍稳定，不能又改补二垒。
+  for (const runner of state.runners) {
+    if (singleAdvanceToThird(state, runner)) {
+      firstToThird = true;
+      break;
+    }
+  }
   for (const runner of state.runners) {
     if (runner.command !== 'run' || runner.returning || runner.direction !== 1) continue;
     const target = runner.path.pointAt(runner.limitProgress);
-    if (distance(runnerPositionAt(runner, state.time), target) < .2) continue;
+    const current = runnerPositionAt(runner, state.time);
+    if (distance(current, target) < .2) continue;
     if (distance(target, bases.home) < .2) return 'home';
     if (distance(target, bases.third) < .2) result = 'third';
   }
+  if (result === 'second' && firstToThird) result = 'third';
   return result;
 }
 

@@ -32,6 +32,10 @@ export interface HitPreview {
   readonly flight: { readonly samples: readonly { time: number; position: Vec2 & { z: number } }[]; duration: number } | null;
   readonly landing: Vec2 | null;
   readonly roll: { start: Vec2; rest: Vec2; distance: number; duration: number } | null;
+  /** 完整轨迹采样（含弹跳与滚动停止），供侧视/球场预览共用。 */
+  readonly trajectory?: readonly { readonly time: number; readonly position: Vec2 & { z: number } }[];
+  readonly stop?: Vec2 | null;
+  readonly boundary?: boolean;
 }
 
 interface FieldBoardProps {
@@ -316,9 +320,12 @@ export default function FieldBoard({
     }
   }
 
-  const flightScreen = preview?.flight?.samples.map((sample) => toScreen({ x: sample.position.x, y: sample.position.y }));
+  const pathSamples = preview?.trajectory ?? preview?.flight?.samples.map((sample) => ({ time: sample.time, position: sample.position })) ?? [];
+  const flightScreen = pathSamples.length > 1
+    ? pathSamples.map((sample) => toScreen({ x: sample.position.x, y: sample.position.y }))
+    : null;
   const rollStart = preview?.roll ? toScreen(preview.roll.start) : null;
-  const rollEnd = preview?.roll ? toScreen(preview.roll.rest) : null;
+  const rollEnd = preview?.stop ? toScreen(preview.stop) : preview?.roll ? toScreen(preview.roll.rest) : null;
 
   return (
     <div className="tt-field-wrap">
@@ -554,7 +561,7 @@ export default function FieldBoard({
               <g>
                 <line x1={rollStart.x} y1={rollStart.y} x2={rollEnd.x} y2={rollEnd.y} className="tt-preview-roll" />
                 <circle cx={rollEnd.x} cy={rollEnd.y} r={5} className="tt-preview-roll-end" />
-                <text x={rollEnd.x + 8} y={rollEnd.y + 14} className="tt-label">滚动终点</text>
+                <text x={rollEnd.x + 8} y={rollEnd.y + 14} className="tt-label">{preview?.boundary ? '越界' : '预计停止'}</text>
               </g>
             ) : null}
           </g>

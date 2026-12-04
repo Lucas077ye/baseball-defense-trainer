@@ -19,6 +19,7 @@ import {
   fielderArrivalEventId,
   fielderEndTime,
   fielderHasToMove,
+  fielderPositionAt,
   runnerEndTime,
   type AdvanceEvent,
   type AdvanceEventKind,
@@ -26,7 +27,7 @@ import {
   type CatchOpportunity,
   type PauseReason,
 } from './advance';
-import { ballStopTime, ballTouchdownTime, firstBallBoundary } from './ball';
+import { ballRollStartTime, ballStateAt, ballStopTime, ballTouchdownTime, firstBallBoundary } from './ball';
 import { distance } from '../domain/geometry';
 import { truncateGroundRoll } from './motion';
 import { earliestHandlerContact, firstCatchOpportunity } from './catch';
@@ -42,7 +43,7 @@ export interface NextEventResult {
   /** 停在事件时刻的状态；暂停时 paused=true，pendingCatch 记录待决策信息。 */
   readonly state: AdvanceState;
   readonly time: number;
-  readonly reason: SimPauseReason;
+  readonly reason: SimPauseReason | 'recoveryContact';
   /** 触发暂停的事件（同刻一批，按事件类型优先级排序）。 */
   readonly pauseEvents: readonly AdvanceEvent[];
   /** 期间登记但不暂停的事件（触地）。 */
@@ -142,19 +143,62 @@ export function advanceToNextEvent(
     if (recovery && current.ball && !current.ballOwner) {
       const handler = current.fielders.find((item) => item.id === recovery.handlerId);
       if (handler) {
-        const from = Math.max(current.time, recovery.startedAt + recovery.minDelay);
-        const time = earliestHandlerContact(current, handler, from);
-        if (time !== null) {
-          pending.push({
-            event: {
-              id: `${current.ball.commandId}:recovery:${handler.id}`,
-              entityId: handler.id,
-              commandId: current.ball.commandId,
-              kind: 'recoveryComplete',
-              time,
-            },
-            pause: true,
-          });
+        if (recovery.pickupTime !== undefined) {
+          // 新流程：先真实接触/拦截，再计拾球控球时间；计时不从漏接时刻起算。
+          if (recovery.contactAt === undefined) {
+            const contact = earliestHandlerContact(current, handler, current.time);
+            if (contact !== null) {
+              pending.push({
+                event: {
+                  id: `${current.ball.commandId}:recovery-contact:${handler.id}`,
+                  entityId: handler.id,
+                  commandId: current.ball.commandId,
+                  kind: 'recoveryContact',
+                  // 处理者已在接球范围内时，接触就是当前时刻；不能落到过去被当作历史事件丢弃。
+                  time: Math.max(contact, current.time),
+                },
+                pause: false,
+              });
+            }
+          } else if (recovery.pickupTime > 0) {
+            pending.push({
+              event: {
+                id: `${current.ball.commandId}:recovery:${handler.id}`,
+                entityId: handler.id,
+                commandId: current.ball.commandId,
+                kind: 'recoveryComplete',
+                time: recovery.contactAt + recovery.pickupTime,
+              },
+              pause: true,
+            });
+          } else {
+            pending.push({
+              event: {
+                id: `${current.ball.commandId}:recovery:${handler.id}`,
+                entityId: handler.id,
+                commandId: current.ball.commandId,
+                kind: 'recoveryComplete',
+                time: recovery.contactAt,
+              },
+              pause: true,
+            });
+          }
+        } else {
+          // 旧存档兼容：保留“最低等待 + 实际接触”的原语义。
+          const from = Math.max(current.time, recovery.startedAt + recovery.minDelay);
+          const time = earliestHandlerContact(current, handler, from);
+          if (time !== null) {
+            pending.push({
+              event: {
+                id: `${current.ball.commandId}:recovery:${handler.id}`,
+                entityId: handler.id,
+                commandId: current.ball.commandId,
+                kind: 'recoveryComplete',
+                time,
+              },
+              pause: true,
+            });
+          }
         }
       }
     }
@@ -250,6 +294,7 @@ export function advanceToNextEvent(
         };
       }
       if (primary.kind === 'recoveryComplete') {
+        const hitEnd = current.recovery?.contactAt ?? time;
         return {
           state: stopAutoChaseOnPossession({
             ...current,
@@ -259,6 +304,7 @@ export function advanceToNextEvent(
             planPending,
             ballOwner: primary.entityId,
             recovery: null,
+            lastCatch: current.lastCatch ?? { fielderId: primary.entityId, type: 'ground', time: hitEnd },
           }, time),
           time,
           reason: 'recoveryComplete',
@@ -272,8 +318,8 @@ export function advanceToNextEvent(
       if (primary.kind === 'boundary' && ball?.roll) {
         const boundary = firstBallBoundary(ball, current.field);
         if (boundary) {
-          const touchdown = ballTouchdownTime(ball);
-          if (boundary.time >= touchdown - TIME_EPSILON_SECONDS) {
+          const rollStart = ballRollStartTime(ball);
+          if (boundary.time >= rollStart - TIME_EPSILON_SECONDS) {
             // 地面球在圆周/边线处严格截断：pieces/rest/distance/duration 同步，停在边界上。
             const travel = distance(ball.roll.start, boundary.position);
             ball = { ...ball, roll: truncateGroundRoll(ball.roll, travel) };
@@ -282,8 +328,18 @@ export function advanceToNextEvent(
               if (!reportedEvents.includes(stoppedId)) reportedEvents = [...reportedEvents, stoppedId];
             }
           } else {
-            // 空中越界：保留飞行与边界暂停供人工确认；落地后不再向外滚动。
-            ball = { ...ball, roll: truncateGroundRoll(ball.roll, 0) };
+            // 首段飞行越界：保留飞行与边界暂停供人工确认（全垒打候选）。
+            // 已落地后的弹跳/滚动越界：把球控在边界，继续后不得再次越界。
+            if (boundary.time > ballTouchdownTime(ball) + TIME_EPSILON_SECONDS) {
+              const sample = ballStateAt(ball, boundary.time);
+              ball = {
+                ...ball,
+                control: { atTime: boundary.time, position: boundary.position, height: sample.height, kind: 'boundary' },
+                roll: truncateGroundRoll(ball.roll, 0),
+              };
+            } else {
+              ball = { ...ball, roll: truncateGroundRoll(ball.roll, 0) };
+            }
           }
         }
       }
@@ -300,6 +356,54 @@ export function advanceToNextEvent(
         time,
         reason,
         pauseEvents: pauseBatch,
+        registered,
+        historical,
+      };
+    }
+
+    // 恢复接触：登记事件同时把球控在真实接触点（保留此前轨迹与高度），
+    // 拾球者同刻从实际位置停下；其他守备/跑者继续按共享时钟移动。
+    const recoveryContact = batch.find((item) => item.event.kind === 'recoveryContact');
+    if (recoveryContact && current.recovery && current.ball) {
+      const time = Math.max(recoveryContact.event.time, current.time);
+      const sample = ballStateAt(current.ball, time);
+      const contactPosition = { x: sample.position.x, y: sample.position.y };
+      const handler = current.fielders.find((fielder) => fielder.id === current.recovery!.handlerId);
+      const handlerPosition = handler ? fielderPositionAt(handler, time) : contactPosition;
+      current = {
+        ...current,
+        time,
+        ball: {
+          ...current.ball,
+          control: { atTime: time, position: contactPosition, height: sample.height, kind: 'pickup' },
+        },
+        fielders: handler
+          ? current.fielders.map((fielder) => fielder.id === handler.id
+            ? {
+                ...fielder,
+                startPosition: handlerPosition,
+                target: handlerPosition,
+                startTime: time,
+                assignment: 'none' as const,
+                reason: 'recovery:control',
+                movementRevision: fielder.movementRevision + 1,
+              }
+            : fielder)
+          : current.fielders,
+        recovery: {
+          ...current.recovery,
+          contactAt: time,
+          contactPosition,
+        },
+      };
+      registered.push(recoveryContact.event);
+      // 接触不是暂停，但状态已改变（球被控住、拾球者停下）；必须交回产品推进层
+      // 重新规划网格，不能在同一轮继续推到 pickup 完成而丢弃这个中间状态。
+      return {
+        state: current,
+        time,
+        reason: 'recoveryContact',
+        pauseEvents: [],
         registered,
         historical,
       };
@@ -325,23 +429,28 @@ export function collectCandidates(state: AdvanceState): Candidate[] {
 
   // 传球球体不产生自由球事件：停止/触地/出界由 throwComplete 表达
   if (ball && !state.ballOwner && !state.throw && !state.pitch && !ball.throwPlan) {
-    if (ball.flight) {
+    // 恢复追球期间不再报触地/停止（接触后由 control 冻结），但边界仍优先暂停。
+    if (!state.recovery) {
+      if (ball.flight) {
+        candidates.push({
+          event: makeEvent(ball.id, ball.commandId, 'ballTouchedDown', ballTouchdownTime(ball)),
+          pause: false,
+        });
+      }
       candidates.push({
-        event: makeEvent(ball.id, ball.commandId, 'ballTouchedDown', ballTouchdownTime(ball)),
-        pause: false,
-      });
-    }
-    const boundary = firstBallBoundary(ball, state.field);
-    if (boundary) {
-      candidates.push({
-        event: makeEvent(ball.id, ball.commandId, 'boundary', boundary.time),
+        event: makeEvent(ball.id, ball.commandId, 'ballStopped', ballStopTime(ball)),
         pause: true,
       });
     }
-    candidates.push({
-      event: makeEvent(ball.id, ball.commandId, 'ballStopped', ballStopTime(ball)),
-      pause: true,
-    });
+    if (!ball.control) {
+      const boundary = firstBallBoundary(ball, state.field);
+      if (boundary) {
+        candidates.push({
+          event: makeEvent(ball.id, ball.commandId, 'boundary', boundary.time),
+          pause: true,
+        });
+      }
+    }
   }
 
   const outIds = new Set((state.outRunners ?? []).map((item) => item.runnerId));

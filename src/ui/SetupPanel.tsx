@@ -33,6 +33,8 @@ interface SetupPanelProps {
   readonly previewing: boolean;
   readonly showParameters?: boolean;
   readonly lockMode?: boolean;
+  /** 跳到参数页修改规则辅助开关与训练参数。 */
+  readonly onOpenParameters?: () => void;
 }
 
 export default function SetupPanel({
@@ -45,6 +47,7 @@ export default function SetupPanel({
   previewing,
   showParameters = true,
   lockMode = false,
+  onOpenParameters,
 }: SetupPanelProps) {
   const [preset,setPreset]=useState<DefensePreset>('normal');
   const bases = useMemo(() => baseCoordinates(setup.config.field), [setup.config.field]);
@@ -123,10 +126,13 @@ export default function SetupPanel({
         <p className="tt-hint">{defenseAdvice(setup)}</p><p className="tt-hint">假触击不击球会切换盗垒模式，默认勾选一/二垒跑者起跑；无人时添加一垒跑者（离垒3m）。其他预设切回击球。训练预设，非实测最优站位；修改出局/跑者后可重新应用，开始前仍可拖动微调。双杀、趋前和防长打调整站位，不自动传球。</p>
         <button type="button" onClick={()=>onChange({...setup,hit:{...setup.hit,speed:10,launchAngle:0,horizontalAngle:0}})}>载入触击出球示例</button><p className="tt-hint">示例仅修改出球速度36km/h、仰角0°、方向0°，防触击预设需单独应用。</p>
       </details>:null}
-      {setup.mode==='hit'?<><label className="tt-rule-toggle"><input type="checkbox" aria-label="跑垒起减速" checked={Boolean(setup.runningDynamics)} onChange={e=>onChange({...setup,runningDynamics:e.target.checked})}/>跑垒起步与到垒减速</label><p className="tt-hint">训练预设：打者挥棒后缓起步；垒上跑者起步更快。直冲一垒不提前减速，冲二垒在到垒前减速。</p></>:null}
-      <label className="tt-rule-toggle"><input type="checkbox" aria-label="自动跑垒" checked={Boolean(setup.autoRunning)} onChange={e=>onChange({...setup,autoRunning:e.target.checked,...(e.target.checked?{automaticOuts:true}:{})})}/>无人操作时自动判断跑垒</label><p className="tt-hint">自动跑垒开启规则辅助判定；手动操作某名跑者后保持手动，可恢复自动。牵制沿用预定反应；训练时间估计不保证安全。</p>
-      <label className="tt-rule-toggle"><input type="checkbox" aria-label="自动出局判定" checked={setup.mode==='pickoff'||Boolean(setup.automaticOuts)} disabled={setup.mode==='pickoff'} onChange={event=>onChange({...setup,automaticOuts:event.target.checked,...(!event.target.checked?{autoRunning:false}:{})})}/>自动接杀、封杀与触杀判定</label>
-      <p className="tt-hint">触杀接触范围 0.35m 为训练简化；牵制按合法动作模拟，不判断投手违例。可回退纠正。</p>
+      <div className="tt-rule-summary" aria-label="规则辅助状态">
+        <strong>规则辅助</strong>
+        <span>{setup.autoRunning ? '自动跑垒开' : '自动跑垒关'} · {setup.automaticOuts ? '自动判定开' : '自动判定关'}{setup.mode === 'hit' ? ` · ${setup.runningDynamics ? '跑垒起减速开' : '跑垒起减速关'}` : ''}</span>
+        {onOpenParameters ? <button type="button" onClick={onOpenParameters}>到参数修改</button> : null}
+        <small>开关与长说明已移到“参数”；准备页只保留状态摘要。</small>
+      </div>
+
       {setup.mode==='pickoff'?<div className="tt-rule-card"><h4>牵制与夹杀</h4><label>投手投球手<select aria-label="投手投球手" value={setup.pitcherHand??'right'} onChange={e=>onChange({...setup,pitcherHand:e.target.value as 'left'|'right'})}><option value="right">右手投手</option><option value="left">左手投手</option></select></label><p className="tt-hint">左投牵制一垒的转身时间减半；二垒不加同样优势。训练预设，仍需实际传球和触杀，不自动保证出局。</p><p>一名跑者位于一垒或二垒。开始后投手传向原垒，传球完成暂停；继续后持球队员追击，其他队员接替保护。</p><label>跑者反应<select aria-label="牵制跑者反应" value={setup.pickoffReaction??'return'} onChange={e=>onChange({...setup,pickoffReaction:e.target.value as SetupState['pickoffReaction']})}><option value="return">扑回原垒</option><option value="advance">冲向下一垒</option><option value="hold">停在离垒位置</option></select></label><label>扑垒速度（米/秒）<input aria-label="扑垒速度" type="range" min={2} max={12} step={.5} value={setup.pickoffDiveSpeed??setup.config.movement.runnerSpeed} onChange={e=>onChange({...setup,pickoffDiveSpeed:Number(e.target.value)})}/><strong>{setup.pickoffDiveSpeed??setup.config.movement.runnerSpeed} m/s</strong></label><p className="tt-hint">短距离扑回的等效速度（训练预设），仅用于牵制返垒；重新进垒恢复正常跑速。反应延迟仍计时，不保证安全。</p><label>反应延迟（秒）<input aria-label="牵制反应延迟" type="number" min={0} max={2} step={.1} value={setup.reactionDelay??.2} onChange={e=>onChange({...setup,reactionDelay:Math.min(2,Math.max(0,Number(e.target.value)||0))})}/></label></div>:null}
       {setup.mode === 'hit' ? (
         <>

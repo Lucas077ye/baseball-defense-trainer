@@ -1,9 +1,8 @@
 import {TRAINING_CASES,caseSetup} from '../state/trainingCases';
 import {problemBundle} from '../state/problemBundle';
-import {frontThrowTarget} from '../simulation/frontBase';
 import { doubleRelayOption } from '../simulation/outfieldDefense';
 import {fakeReadLabel} from '../simulation/fakeRead';
-import {createSimConfig,trainingThrowConfig,DEFAULT_SIM_CONFIG} from '../domain/config';
+import {createSimConfig,trainingThrowConfig,trainingGroundConfig,DEFAULT_SIM_CONFIG} from '../domain/config';
 // 棒球战术推演板：控制/临场战术（球场、准备、参数、预览、传球与复盘）。
 import { confirmHomeRun, isHomeRunCandidate } from '../state/homeRun';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -14,6 +13,7 @@ import {
   beginChase,
   appealRetouch,
   stopChase,
+  throwToRundownEnd,
   advanceSession,
   applyScenarioCommand,
   endScenario,
@@ -24,7 +24,6 @@ import {
   switchBranch,
   previousPauseSession,
   compareSameScene,
-  nextSessionEvent,
   runnerMoveOptions,
   type ScenarioCommand,
   type ScenarioSession,
@@ -56,7 +55,9 @@ import BetaGuide,{BETA_VERSION} from './BetaGuide';
 import SetupPanel from './SetupPanel';
 import { scheduleThrowAtPause } from '../simulation/tacticalCommands';
 import { explainPause, runnerTargetText } from '../state/pauseExplain';
-import { createRelayDraft, isRelayDraftForSession, matchRelayCompletion, type RelayDraft } from './throwRelay';
+import { describePlayStatus } from '../state/playStatus';
+import { createRelayDraft, isRelayDraftForSession, matchRelayCompletion, relayTargetBaseAt, resolveRelaySecond, retargetRelayDraft, type RelayDraft } from './throwRelay';
+import {rundownEnds, rundownStamina, rundownThrowOption} from '../simulation/rundown';
 import { formatClock } from './fieldTransform';
 import './tactics.css';
 
@@ -117,7 +118,7 @@ interface PendingFielderEdit {
 }
 
 export default function TacticsApp() {
-  const [setup, setSetup] = useState<SetupState>(() => makeSetup({autoRunning:true,automaticOuts:true,runningDynamics:true,pitcherHand:'right',config:createSimConfig({throw:trainingThrowConfig(DEFAULT_SIM_CONFIG.throw)})}));
+  const [setup, setSetup] = useState<SetupState>(() => makeSetup({autoRunning:true,automaticOuts:true,runningDynamics:true,pitcherHand:'right',config:createSimConfig({ground:trainingGroundConfig(DEFAULT_SIM_CONFIG.ground),throw:trainingThrowConfig(DEFAULT_SIM_CONFIG.throw)})}));
   const [session, setSession] = useState<ScenarioSession | null>(null);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
@@ -159,6 +160,7 @@ export default function TacticsApp() {
   const [relayFielderId, setRelayFielderId] = useState('');
   const [relayPoint, setRelayPoint] = useState<Vec2 | null>(null);
   const [relayDraft, setRelayDraft] = useState<RelayDraft | null>(null);
+  const syncedRelayRef = useRef<string | null>(null);
   const nextBatterBusyRef = useRef(false);
   const nextModalRef = useRef<HTMLElement | null>(null);
   const nextEntryRef = useRef<HTMLButtonElement | null>(null);
@@ -183,10 +185,21 @@ export default function TacticsApp() {
   const relayPointResolved = relayPoint ?? (relayFielder && session ? (relayUsesPlan ? relayFielder.target : fielderPositionAt(relayFielder, session.state.time)) : null);
   const relayMatch = relayDraft && session ? matchRelayCompletion(relayDraft, session) : 'notReady';
   const relayAwaiting = relayMatch === 'awaitingSecond' && relayDraft !== null;
+  // 统一“最终目标”来源：接应计划存在时默认用锁定的点/人；首段完成后用户在界面改选则用新选择。
+  const finalTargetPoint: Vec2 | null = relayDraft
+    ? (relayAwaiting && receivePoint ? receivePoint : relayDraft.finalPoint)
+    : (receivePoint ?? bases[selectedBase]);
+  const finalTargetReceiver = relayDraft
+    ? (relayAwaiting && session?.state.fielders.some((fielder) => fielder.id === receiverId) ? receiverId : relayDraft.targetFielderId)
+    : receiverId;
+  const finalTargetBase = relayDraft
+    ? relayTargetBaseAt(finalTargetPoint, bases, relayDraft.targetBase)
+    : selectedBase;
+  const finalTargetIsCustom = Boolean(finalTargetPoint && !BASES.some((base) => distance(bases[base], finalTargetPoint) < 0.01));
 
   const throwPreview = useMemo(() => {
-    const previewPoint = relayDraft ? (receivePoint ?? relayDraft.finalPoint) : throwMode === 'relay' ? relayPointResolved : receivePoint;
-    const previewReceiver = relayDraft ? receiverId : throwMode === 'relay' ? relayFielderId : receiverId;
+    const previewPoint = relayDraft ? relayDraft.finalPoint : throwMode === 'relay' ? relayPointResolved : receivePoint;
+    const previewReceiver = relayDraft ? relayDraft.targetFielderId : throwMode === 'relay' ? relayFielderId : receiverId;
     if (!session || !session.state.paused || !session.state.ballOwner || !previewPoint || !previewReceiver) return null;
     if (session.state.pendingCatch || session.state.recovery || session.state.throw) return null;
     if (pendingEdit !== null || pickMode !== null) return null;
@@ -221,6 +234,10 @@ export default function TacticsApp() {
 
   const pauseExplanation = useMemo(
     () => (session ? explainPause(session, session.events) : null),
+    [session],
+  );
+  const playStatus = useMemo(
+    () => (session && session.mode === 'hit' && session.status !== 'setup' ? describePlayStatus(session) : null),
     [session],
   );
 
@@ -392,17 +409,34 @@ export default function TacticsApp() {
   }, [nextBatterOpen]);
 
   useEffect(() => {
-    if (!relayDraft) return;
+    if (!relayDraft) {
+      syncedRelayRef.current = null;
+      return;
+    }
     if (!session || !isRelayDraftForSession(relayDraft, session)) {
       setRelayDraft(null);
       setRelayPoint(null);
+      setThrowMode('direct');
+      syncedRelayRef.current = null;
       return;
     }
     if (!session.actions.some((action) => action.id === relayDraft.firstThrowCommandId)) {
       setRelayDraft(null);
       setRelayPoint(null);
+      setThrowMode('direct');
+      syncedRelayRef.current = null;
+      return;
     }
-  }, [session, relayDraft]);
+    // 首段接稳后，把锁定的最终目标显示出来；此后用户的改选才是有意修改。
+    if (relayAwaiting && syncedRelayRef.current !== relayDraft.firstThrowCommandId) {
+      syncedRelayRef.current = relayDraft.firstThrowCommandId;
+      setReceiverId(relayDraft.targetFielderId);
+      setReceivePoint(relayDraft.finalPoint);
+      setSelectedBase(relayDraft.targetBase);
+      setThrowEditor(null);
+      setPickMode(null);
+    }
+  }, [session, relayDraft, relayAwaiting]);
 
   const initStorage = useCallback(async () => {
     setStorageBusy(true);
@@ -442,6 +476,8 @@ export default function TacticsApp() {
       if (delta > 0) {
         try {
           const next = advanceSession(current, current.state.time + delta * speed);
+          // 运行中指令必须看到当前真实时刻，而不是上一帧 React 快照。
+          sessionRef.current = next;
           setSession(next);
           if (next.status !== 'running') {
             setPlaying(false);
@@ -516,33 +552,12 @@ export default function TacticsApp() {
     }
   };
 
-  const nextEvent = () => {
-    setPlaying(false);
-    if (!session) return;
-    if (blocked) {
-      setNotice('请先确认或取消未完成的战术编辑。');
-      return;
-    }
-    try {
-      let base = session;
-      if (base.status === 'running' || !base.state.paused) {
-        base = pauseSession(base);
-        setSession(base);
-      }
-      const outcome = nextSessionEvent(base);
-      setSession(outcome.session);
-      if (outcome.result === 'event') setNotice('已推进到下一个真实事件。');
-      else if (outcome.result === 'noAction') setNotice('当前没有待执行行动，已停在原时刻。');
-      else setNotice('达到时间上限仍未出现事件（仍有活动进行），已停在当前时刻；可继续播放。');
-    } catch (error) {
-      setNotice((error as Error).message);
-    }
-  };
   const pause = () => {
     if (!session) return;
     setPlaying(false);
     try {
       setSession(pauseSession(session));
+      setNotice('已暂停；可继续播放或安排战术。');
     } catch (error) {
       setNotice((error as Error).message);
     }
@@ -999,6 +1014,69 @@ export default function TacticsApp() {
   const candidate = catchCandidate && pendingCatch?.candidates.includes(catchCandidate) ? catchCandidate : pendingCatch?.candidates[0] ?? null;
   const pauseLabel = (reason: string | null) => (reason ? PAUSE_LABEL[reason] ?? reason : '暂停');
 
+  /**
+   * 运行中的夹杀指令：以 sessionRef 当前真实模拟时刻原子暂停 → 下达 → 恢复。
+   * 不等待旧追球目标；球在飞行中/接球待办/已结束时明确拒绝。
+   */
+  const runLiveRundownCommand = (
+    label: string,
+    run: (paused: ScenarioSession) => ScenarioSession,
+    options: {allowThrow?: boolean; resumeAfter?: boolean} = {},
+  ) => {
+    const current = sessionRef.current;
+    if (!current) return;
+    if (current.status === 'ended') { setNotice('情景已结束，不能再下达夹杀指令。'); return; }
+    if (current.state.pendingCatch) { setNotice('有未完成的接球决策，不能下达夹杀指令。'); return; }
+    if (current.state.throw && !options.allowThrow) { setNotice('球正在飞行中，等接稳暂停后再传球或追击。'); return; }
+    if (current.state.recovery) { setNotice('正在追球恢复，不能下达夹杀指令。'); return; }
+    const wasRunning = current.status === 'running' && !current.state.paused;
+    const shouldResume = wasRunning || options.resumeAfter === true;
+    let base = current;
+    try {
+      if (wasRunning) base = pauseSession(current);
+      const next = run(base);
+      const settled = shouldResume ? resumeSession(next) : next;
+      sessionRef.current = settled;
+      setSession(settled);
+      setRelayDraft(null);
+      setRelayPoint(null);
+      setThrowEditor(null);
+      setPickMode(null);
+      setPlaying(shouldResume);
+      setNotice(label);
+    } catch (error) {
+      setPlaying(false);
+      setNotice((error as Error).message);
+    }
+  };
+
+  /** 运行中/暂停都可点击的随时传球；重复点击由 sessionRef 上的 throw 状态拦住。 */
+  const liveRundownThrow = (kind: 'next' | 'back') => {
+    const current = sessionRef.current;
+    if (!current) return;
+    if (current.status === 'ended') { setNotice('情景已结束，不能传球。'); return; }
+    if (current.state.pendingCatch) { setNotice('有未完成的接球决策，不能传球。'); return; }
+    if (current.state.throw) { setNotice('球正在飞行中，等接稳暂停后再传。'); return; }
+    const option = rundownThrowOption(current.state, kind);
+    if (!option) { setNotice('当前没有可用的夹杀接球队员。'); return; }
+    const label = `传向${kind === 'next' ? '二垒端' : '一垒端'} → ${option.receiverId}（接稳后暂停）`;
+    // 已暂停时也直接出手并播放到接稳暂停，与“开始传球”一致。
+    runLiveRundownCommand(label, (paused) => throwToRundownEnd(paused, kind).session, {resumeAfter: true});
+  };
+
+  const liveBeginChase = (runnerId: string) => {
+    runLiveRundownCommand('继续由当前持球者追击；两端按实际准备接替。', (paused) => beginChase(paused, runnerId));
+  };
+
+  const liveStopChase = () => {
+    runLiveRundownCommand('已停止追击并清理本次两端轮转。', (paused) => stopChase(paused));
+  };
+
+  const liveRundownRunnerCommand = (command: ScenarioCommand, label: string) => {
+    // 跑者反向不等球落地/接稳；传球飞行中仍允许改跑者方向。
+    runLiveRundownCommand(label, (paused) => applyScenarioCommand(paused, command), {allowThrow: true});
+  };
+
   const runnerPanel = (current: ScenarioSession) => {
     const active = current.state.runners.find((runner) => runner.id === selectedRunnerId) ?? current.state.runners[0];
     const outRunners = current.state.outRunners ?? [];
@@ -1085,14 +1163,89 @@ export default function TacticsApp() {
       </section>
     );
   };
-  const throwFrontBase = (runnerId:string) => {
-    if(!session || blocked)return;
-    try {
-      const {base:target,receiverId,receivePoint}=frontThrowTarget(session.state,runnerId);
-      const next=applyScenarioCommand(session,{kind:'throw',receiverId,receivePoint});
-      setSession(resumeSession(next));setPlaying(true);setRelayDraft(null);setNotice(`传向前位${BASE_LABEL[target]} · ${receiverId}，传球完成后暂停。`);
-    }catch(error){setNotice((error as Error).message);}
+  const rundownPanel = (current: ScenarioSession) => {
+    const state = current.state;
+    if (!state.rules?.enabled || current.status === 'ended' || state.runners.length === 0) return null;
+    const chaseId = state.rules.chaseRunnerId;
+    const throwBusy = Boolean(state.throw);
+    const passBlocked =
+      current.state.pendingCatch ? '先处理接球机会'
+        : throwBusy ? '球在飞行中'
+          : !state.ballOwner ? '暂时无人持球'
+            : blocked ? '先确认未完成编辑'
+              : null;
+    const canChase = Boolean(state.ballOwner) && !throwBusy && !state.pendingCatch && !blocked;
+    const canStop = Boolean(chaseId) && !throwBusy && !state.pendingCatch && !blocked;
+    const canRunner = !state.pendingCatch && !blocked;
+    return <section className="tt-card tt-rule-card tt-rundown-card" aria-label="夹杀两端接替">
+      <h3>{current.mode === 'pickoff' ? '牵制 / 夹杀 · 两端接替' : '跑者攻防 · 夹杀两端接替'}</h3>
+      <p className="tt-hint">追击中可随时传向任一端；系统在当前真实时刻暂停、下达并恢复。每段接稳仍暂停，传球者先退出跑垒线再回原端后方。</p>
+      <div className="tt-row tt-rundown-auto" role="status" aria-label="自动夹杀状态">
+        <strong>{!chaseId
+          ? (state.rules.autoRundown === true ? '自动夹杀 · 待指定追击对象' : '手动夹杀')
+          : (state.rules.autoRundown === true && state.rules.rundownManual !== true ? '自动夹杀' : '手动夹杀')}</strong>
+        {state.rules.autoRundownLog?.length ? (() => {
+          const latest = state.rules.autoRundownLog![state.rules.autoRundownLog!.length - 1]!;
+          return <span className="tt-hint">最近自动 {formatClock(latest.time)} · {latest.throwerId}→{latest.receiverId}（{BASE_LABEL[latest.endpoint]}端）</span>;
+        })() : null}
+        {!chaseId ? <span className="tt-hint">先点“持球追击”指定本次对象；恢复自动策略不会替你选人。</span> : null}
+        {chaseId && (state.rules.autoRundown !== true || state.rules.rundownManual === true) ? (
+          <button type="button" disabled={!isPaused || blocked} onClick={() => command({kind: 'rundownAuto', enabled: true})}>恢复自动</button>
+        ) : null}
+      </div>
+      {state.runners.map((runner) => {
+        const isChased = chaseId === runner.id;
+        const ends = rundownEnds(state, runner.id);
+        const origin = state.rules!.origins[runner.id];
+        const returnBase = state.rules!.retouch[runner.id];
+        const next = runnerMoveOptions(state, runner.id).direct[0];
+        const backOption = isChased ? rundownThrowOption(state, 'back') : null;
+        const nextOption = isChased ? rundownThrowOption(state, 'next') : null;
+        const canPass = isChased && passBlocked === null;
+        return <div className="tt-rule-runner" key={runner.id}>
+          <strong>{runnerLabel(runner.id)}{isChased ? ' · 夹杀中' : ''}{returnBase ? ` · 必须回${BASE_LABEL[returnBase]}` : ''}</strong>
+          <p className="tt-hint tt-rundown-status">
+            跑者方向：{runner.returning ? `向${BASE_LABEL[ends.back]}` : `向${BASE_LABEL[ends.front]}`}
+            {' · '}体力 <strong>{Math.round(rundownStamina(runner) * 100)}%</strong>
+            {runner.stamina !== undefined ? ' · 折返训练预设（未校准）' : ''}
+          </p>
+          {isChased ? <>
+            <div className="tt-rundown-group" role="group" aria-label="夹杀防守传球">
+              <span className="tt-rundown-label">防守传球（运行中可直接点）</span>
+              <div className="tt-row">
+                <button type="button" disabled={!canPass || !backOption} title={passBlocked ?? undefined} onClick={() => liveRundownThrow('back')}>传向{BASE_LABEL[ends.back]}端 → {backOption?.receiverId ?? '准备中'}</button>
+                <button type="button" disabled={!canPass || !nextOption} title={passBlocked ?? undefined} onClick={() => liveRundownThrow('next')}>传向{BASE_LABEL[ends.front]}端 → {nextOption?.receiverId ?? '准备中'}</button>
+              </div>
+              {backOption || nextOption ? <p className="tt-hint">预计接球：{backOption ? `${backOption.receiverId} 到${BASE_LABEL[ends.back]}端 ${backOption.eta.toFixed(2)}s` : '—'}；{nextOption ? `${nextOption.receiverId} 到${BASE_LABEL[ends.front]}端 ${nextOption.eta.toFixed(2)}s` : '—'}。未到位仍可传，接球等待计入传球计划。</p> : null}
+            </div>
+            <div className="tt-rundown-group" role="group" aria-label="夹杀跑者指令">
+              <span className="tt-rundown-label">跑者手动指令（优先于自动跑垒）</span>
+              <div className="tt-row">
+                <button type="button" disabled={!canRunner || runner.returning} onClick={() => liveRundownRunnerCommand({kind: 'return', runnerId: runner.id, base: ends.back}, `跑者回${BASE_LABEL[ends.back]}；跑者指令优先。`)}>跑者回{BASE_LABEL[ends.back]}</button>
+                <button type="button" disabled={!canRunner} onClick={() => liveRundownRunnerCommand({kind: 'retarget', runnerId: runner.id, base: ends.front, route: 'direct'}, `跑者冲${BASE_LABEL[ends.front]}；跑者指令优先。`)}>跑者冲{BASE_LABEL[ends.front]}</button>
+              </div>
+            </div>
+            <div className="tt-rundown-group" role="group" aria-label="夹杀追击控制">
+              <span className="tt-rundown-label">追击控制</span>
+              <div className="tt-row">
+                <button type="button" disabled={!canChase} onClick={() => liveBeginChase(runner.id)}>继续追击</button>
+                <button type="button" disabled={!canStop} onClick={liveStopChase}>停止追击</button>
+              </div>
+            </div>
+          </> : <div className="tt-row">
+            <button type="button" disabled={!canChase} onClick={() => liveBeginChase(runner.id)}>持球追击</button>
+          </div>}
+          {passBlocked && isChased ? <p className="tt-hint">传球按钮已禁用：{passBlocked}。</p> : null}
+          {origin && origin !== 'home' ? <div className="tt-row tt-rundown-secondary">
+            <button type="button" disabled={!canRunner || Boolean(returnBase) || !next} onClick={() => liveRundownRunnerCommand({kind: 'retarget', runnerId: runner.id, base: next!, route: 'direct'}, '跑者冲下一垒。')}>跑者冲下一垒</button>
+            {returnBase ? <button type="button" disabled={!canRunner} onClick={() => { try { const latest = sessionRef.current; if (!latest) return; const base = latest.status === 'running' && !latest.state.paused ? pauseSession(latest) : latest; setSession(appealRetouch(base, runner.id)); setPlaying(false); } catch (error) { setNotice((error as Error).message); } }}>申诉未返垒</button> : null}
+          </div> : null}
+        </div>;
+      })}
+      <p className="tt-hint">真实触杀才出局；安全到垒即停止并清理轮转。详细规则与未校准参数见参数页。</p>
+    </section>;
   };
+
   const sessionPanels = () => {
     if (!session) return null;
     const legalReceivers = session.state.fielders.filter((fielder) => fielder.id !== session.state.ballOwner);
@@ -1162,23 +1315,43 @@ export default function TacticsApp() {
       }
     };
 
+    const resetRelayPlan = () => {
+      setRelayDraft(null);
+      setRelayPoint(null);
+      setRelayFielderId('');
+      setThrowMode('direct');
+      setReceivePoint(null);
+      setThrowEditor(null);
+      setPickMode(null);
+      syncedRelayRef.current = null;
+    };
+
     const submitRelaySecond = (play: boolean) => {
-      if (!relayDraft || !receiverValid) return;
-      const point = bases[selectedBase];
+      if (!relayDraft) return;
       try {
-        const next = applyScenarioCommand(session, { kind: 'throw', receiverId, receivePoint: point });
-        setRelayDraft(null);
-        setRelayPoint(null);
+        // 默认执行首段锁定的目标；只有用户在首段完成后显式改选时才覆盖。
+        const overridePoint = relayAwaiting && receivePoint ? receivePoint : relayDraft.finalPoint;
+        const overrideReceiver = relayAwaiting && receiverValid ? receiverId : relayDraft.targetFielderId;
+        const target = resolveRelaySecond(relayDraft, session, {
+          receiverId: overrideReceiver,
+          receivePoint: overridePoint,
+          targetBase: relayTargetBaseAt(overridePoint, bases, relayDraft.targetBase),
+        });
+        const next = applyScenarioCommand(session, { kind: 'throw', receiverId: target.receiverId, receivePoint: target.receivePoint });
+        resetRelayPlan();
+        setThrowPlanError(null);
         if (play) {
           setSession(resumeSession(next));
           setPlaying(true);
-          setNotice('第二段传球已开始。');
+          setNotice(`第二段：${target.receiverId}（${BASE_LABEL[target.targetBase]}），接稳后暂停。`);
         } else {
           setSession(next);
           setNotice('已安排第二段并保持暂停；点击底栏继续才会出手。');
         }
       } catch (error) {
-        setThrowPlanError((error as Error).message);
+        const message = (error as Error).message;
+        setThrowPlanError(message);
+        if (message.includes('失效')) resetRelayPlan();
       }
     };
 
@@ -1204,19 +1377,6 @@ export default function TacticsApp() {
     return (
       <>
         {['fakeHit','fakeTake'].includes(session.state.buntDefense?.play??'')?<section className="tt-card" aria-label="假触击识别状态"><strong>{fakeReadLabel(session.state)}</strong><p className="tt-hint">识别延迟 {session.state.buntDefense?.readDelay??0} s · 按模拟时钟计时，手动接管优先。</p></section>:null}
-        {session.mode === 'hit' ? <section className="tt-card tt-inning-flow" aria-label="局面结束与下一打者">
-          <div className="tt-flow-eyebrow">打席流程</div>
-          {session.actions.some(action => action.kind === 'homeRun') ? <p className="tt-hint">本次全垒打得分：{String(session.actions.find(action => action.kind === 'homeRun')?.payload.runs ?? 0)} 分 · 已写入复盘记录</p> : null}
-          <h3>{session.situation.outs >= 3 ? '三出局 · 半局结束' : session.actions.some(action => action.kind === 'homeRun') ? '全垒打已确认' : '完成本次局面'}</h3>
-          {isHomeRunCandidate(session) ? <>
-            <p>界内高飞球越过 2 米训练围栏，可确认全垒打；当前存活跑者与打者共 {session.state.runners.length} 分。</p>
-            <button type="button" className="tt-home-run" disabled={blocked || storageBusy || replayBusy || nextBatterBusy} onClick={() => { try { const next = confirmHomeRun(session); setSession(next); sessionRef.current = next; setPlaying(false); setRelayDraft(null); setPickMode(null); setPendingEdit(null); setNotice('全垒打已确认并记录得分；可进入下一打者。'); } catch (error) { setNotice((error as Error).message); } }}>确认全垒打</button>
-          </> : null}
-          {session.situation.outs < 3 ? <>
-            <p className="tt-hint">结束本次攻防后，确认每位跑者的落垒或得分，再进入下一打者；旧打席保留供复盘。</p>
-            <button type="button" className="tt-next-batter-primary" ref={nextEntryRef} disabled={!(isPaused || session.status === 'ended') || nextBatterBusy || blocked || pendingEdit !== null || pickMode !== null || storageBusy || replayBusy || Boolean(session.state.pendingCatch) || Boolean(session.state.recovery) || Boolean(session.state.throw)} onClick={() => { setNextError(null); setNextAssignments({}); setNextBatterOpen(true); }}>结束本次局面 → 下一打者</button>
-          </> : <div><p>本半局已结束；旧记录保留，新半局从零出局、空垒开始。</p><button type="button" onClick={()=>requestReplace('准备新半局，当前记录请先保存',()=>{setPlaying(false);setSession(null);sessionRef.current=null;setSetup({...setup,name:'新半局训练',outs:0,strikes:0,runners:[]});setRelayDraft(null);setPickMode(null);setPendingEdit(null);setReceivePoint(null);setTab('setup');})}>准备新半局</button></div>}
-        </section> : null}
 
         <div className="tt-phase">
           <strong>{explanation.title}</strong>
@@ -1290,7 +1450,7 @@ export default function TacticsApp() {
           </section>
         ) : null}
 
-        {session.state.rules?.enabled && session.status!=='ended' && session.state.runners.length>0 ? <section className="tt-card tt-rule-card"><h3>{session.mode==='pickoff'?'牵制 / 夹杀':'跑者攻防'}</h3><p className="tt-hint">每段传球后暂停；触杀或封杀在发生时立即暂停。持球追击不等于踩垒封杀。</p>{session.state.runners.map(runner=>{const origin=session.state.rules!.origins[runner.id];const returnBase=session.state.rules!.retouch[runner.id];const next=runnerMoveOptions(session.state,runner.id).direct[0];return <div className="tt-rule-runner" key={runner.id}><strong>{runnerLabel(runner.id)}{returnBase?` · 必须回${BASE_LABEL[returnBase]}`:''}</strong><div className="tt-row"><button type="button" disabled={!isPaused||blocked||!session.state.ballOwner||Boolean(session.state.throw)} onClick={()=>{try{setSession(beginChase(session,runner.id));setNotice('已安排持球追击与两端接替，点击继续。');}catch(error){setNotice((error as Error).message);}}}>持球追击</button><button type="button" disabled={!isPaused||blocked||!session.state.ballOwner||Boolean(session.state.throw)} onClick={()=>throwFrontBase(runner.id)}>传向前位垒包</button>{origin&&origin!=='home'?<><button type="button" disabled={!isPaused||blocked||Boolean(runner.returning)} onClick={()=>{try{setSession(applyScenarioCommand(session,{kind:'return',runnerId:runner.id,base:origin}));}catch(error){setNotice((error as Error).message);}}}>{runner.returning?'正在返垒':'立即返垒'}</button><button type="button" disabled={!isPaused||blocked||Boolean(returnBase)||!next} onClick={()=>{try{setSession(applyScenarioCommand(session,{kind:'retarget',runnerId:runner.id,base:next!,route:'direct'}));}catch(error){setNotice((error as Error).message);}}}>向下一垒</button></>:null}{returnBase?<button type="button" disabled={!isPaused||blocked} onClick={()=>{try{setSession(appealRetouch(session,runner.id));setPlaying(false);}catch(error){setNotice((error as Error).message);}}}>申诉未返垒</button>:null}</div></div>})}{session.state.rules.chaseRunnerId?<button type="button" disabled={!isPaused||blocked||Boolean(session.state.throw)} onClick={()=>{try{setSession(stopChase(session));}catch(error){setNotice((error as Error).message);}}}>停止追击</button>:null}</section>:null}
+        {rundownPanel(session)}
         <section className="tt-card">
           <h3>传球{session.state.ballOwner ? ` · 持球者 ${session.state.ballOwner}` : ''}</h3>
           {session.state.throw ? (() => {
@@ -1314,57 +1474,68 @@ export default function TacticsApp() {
               </section> : null}
               <div className="tt-checklist" aria-label="传球战术清单">
                 <button type="button" className={throwEditor === 'target' ? 'tt-plan-row is-editing' : 'tt-plan-row'} onClick={() => { setThrowEditor(throwEditor === 'target' ? null : 'target'); setPickMode(null); }} aria-expanded={throwEditor === 'target'}>
-                  <span>01　目标位置</span><strong>{receivePoint ? (BASES.find(base => distance(bases[base], receivePoint) < .01) ? BASE_LABEL[BASES.find(base => distance(bases[base], receivePoint) < .01)!] : '自定义位置') : '请选择'}</strong><small>修改</small>
+                  <span>01　最终目标位置</span><strong>{finalTargetIsCustom ? '自定义位置' : BASE_LABEL[finalTargetBase]}{relayDraft ? ' · 已锁定' : !receivePoint ? ' · 默认' : ''}</strong><small>修改</small>
                 </button>
                 {throwEditor === 'target' ? <div className="tt-plan-editor">
                   <div className="tt-row tt-base-quick" role="group" aria-label="最终目标垒包">
-                    {BASES.map(base => <button key={base} type="button" aria-label={`最终目标${BASE_LABEL[base]}`} onClick={() => { setSelectedBase(base); setReceivePoint(bases[base]); setPickMode(null); setThrowEditor('player'); }}>{BASE_LABEL[base]}</button>)}
+                    {BASES.map(base => <button key={base} type="button" aria-label={`最终目标${BASE_LABEL[base]}`} onClick={() => { setSelectedBase(base); setReceivePoint(bases[base]); setPickMode(null); setThrowEditor('player'); if (relayAwaiting && relayDraft && session) { try { setRelayDraft(retargetRelayDraft(relayDraft, session, { receiverId: finalTargetReceiver, receivePoint: bases[base], targetBase: base })); } catch (error) { setThrowPlanError((error as Error).message); } } }}>{BASE_LABEL[base]}</button>)}
                   </div>
                   <button type="button" onClick={() => setPickMode('throw')}>在球场选位置</button>
+                  {relayAwaiting ? <p className="tt-hint">首段已完成；改选会更新锁定的最终目标，下一段只执行一次。</p> : null}
                 </div> : null}
                 <button type="button" className={throwEditor === 'player' ? 'tt-plan-row is-editing' : 'tt-plan-row'} onClick={() => { setThrowEditor(throwEditor === 'player' ? null : 'player'); setPickMode(null); }} aria-expanded={throwEditor === 'player'}>
-                  <span>02　目标队员</span><strong>{receiverValid ? receiverId : '请选择'}</strong><small>修改</small>
+                  <span>02　目标队员</span><strong>{legalReceivers.some((fielder) => fielder.id === finalTargetReceiver) ? finalTargetReceiver : '请选择'}</strong><small>修改</small>
                 </button>
                 {throwEditor === 'player' ? <div className="tt-plan-editor">
-                  <label>目标队员<select aria-label="目标队员" value={receiverValid ? receiverId : ''} onChange={event => { setReceiverId(event.target.value); if(event.target.value === relayFielderId) { setRelayFielderId(''); setRelayPoint(null); } }}>
-                    {!receiverValid ? <option value="">请选择</option> : null}
+                  <label>目标队员<select aria-label="目标队员" value={legalReceivers.some((fielder) => fielder.id === finalTargetReceiver) ? finalTargetReceiver : ''} onChange={event => { setReceiverId(event.target.value); if(event.target.value === relayFielderId) { setRelayFielderId(''); setRelayPoint(null); } if (relayAwaiting && relayDraft && session) { try { setRelayDraft(retargetRelayDraft(relayDraft, session, { receiverId: event.target.value, receivePoint: finalTargetPoint ?? relayDraft.finalPoint, targetBase: finalTargetBase })); } catch (error) { setThrowPlanError((error as Error).message); } } }}>
+                    {!legalReceivers.some((fielder) => fielder.id === finalTargetReceiver) ? <option value="">请选择</option> : null}
                     {legalReceivers.map(fielder => <option key={fielder.id} value={fielder.id}>{fielder.id}</option>)}
                   </select></label>
                   <button type="button" onClick={() => setPickMode('receiver')}>在球场选队员</button>
                 </div> : null}
                 <button type="button" className={throwEditor === 'relay' ? 'tt-plan-row is-editing' : 'tt-plan-row'} onClick={() => { setThrowEditor(throwEditor === 'relay' ? null : 'relay'); setPickMode(null); }} aria-expanded={throwEditor === 'relay'}>
-                  <span>03　接应</span><strong>{relayAwaiting ? '首段已完成' : throwMode === 'relay' ? relayFielderId || '待选择' : '不经接应 · 直传'}</strong><small>修改</small>
+                  <span>03　接应</span><strong>{relayDraft ? (relayAwaiting ? '首段已完成 · 最终目标已锁定' : '首段进行中') : throwMode === 'relay' ? relayFielderId || '待选择' : '不经接应 · 直传'}</strong><small>修改</small>
                 </button>
                 {throwEditor === 'relay' ? <div className="tt-plan-editor">
+                  {relayDraft ? <p className="tt-hint">接应计划：{relayDraft.relayFielderId}（接应）→ {relayDraft.targetFielderId}（{BASE_LABEL[relayDraft.targetBase]}）。首段接稳后只执行这一段；失效或取消后恢复直传。</p> : <>
                   <div className="tt-segment" role="group" aria-label="传球方式">
                     <button type="button" aria-pressed={throwMode === 'direct'} onClick={() => { setThrowMode('direct'); setRelayDraft(null); setRelayFielderId(''); setRelayPoint(null); setPickMode(null); }}>直传</button>
                     <button type="button" aria-pressed={throwMode === 'relay'} onClick={() => { if(throwMode === 'relay') { setThrowMode('direct'); setRelayDraft(null); setRelayPoint(null); setRelayFielderId(''); setPickMode(null); } else setThrowMode('relay'); }}>经接应</button>
                   </div>
-                  {throwMode === 'relay' && !relayAwaiting ? <>
+                  {throwMode === 'relay' ? <>
                     <label>接应队员<select aria-label="接应队员" value={relayFielderId} onChange={event => {setRelayFielderId(event.target.value);setRelayPoint(null);}}>
                       <option value="">请选择</option>{legalReceivers.filter(f=>f.id!==receiverId).map(f=><option key={f.id} value={f.id}>{f.id}</option>)}
                     </select></label>
                     <p className="tt-hint">接应位置：{relayPoint ? '自定义地图位置' : relayUsesPlan ? '提前接应目标（需实际跑到）' : '队员当前位置'} · 再点经接应可取消</p>
                     <button type="button" disabled={!relayFielderId} onClick={()=>setPickMode('relay')}>自定义接应位置</button>
                   </> : null}
+                  </>}
                 </div> : null}
               </div>
               <p className="tt-hint tt-plan-note">蓝色为当前编辑项；点击球场可填写当前选择。执行前不会改变球员位置。</p>
               <p className="tt-hint">
-                路线：{relayAwaiting ? `${session.state.ballOwner}（接应已完成）` : `${session.state.ballOwner}${throwMode === 'relay' ? ` → ${relayFielderId || '接应'}（接应）` : ''}`} → {receiverValid ? receiverId : '目标队员'}（{receivePoint && !BASES.some((base) => distance(bases[base], receivePoint) < 0.01) ? '自定义位置' : BASE_LABEL[selectedBase]}）
+                路线：{relayAwaiting ? `${session.state.ballOwner}（接应已完成）` : `${session.state.ballOwner}${throwMode === 'relay' ? ` → ${relayFielderId || '接应'}（接应）` : ''}`} → {legalReceivers.some((fielder) => fielder.id === finalTargetReceiver) ? finalTargetReceiver : '目标队员'}（{finalTargetIsCustom ? '自定义位置' : BASE_LABEL[finalTargetBase]}）
               </p>
               <p className="tt-hint">当前段预计：{throwPreview ? `${throwPreview.total.toFixed(2)} s` : '选择目标/接应后显示'}</p>
-              {relayAwaiting ? (
+              {relayDraft ? (
+                relayAwaiting ? (
                 <>
-                  <p className="tt-hint">接应已完成；下一段目标为 {receiverValid ? receiverId : '目标队员'}（{BASE_LABEL[selectedBase]}）。</p>
+                  <p className="tt-hint">接应已完成；下一段真实目标为 {legalReceivers.some((fielder) => fielder.id === finalTargetReceiver) ? finalTargetReceiver : relayDraft.targetFielderId}（{BASE_LABEL[finalTargetBase]}）。改选目标后再点继续即可。</p>
                   <div className="tt-row">
-                    <button type="button" className="tt-primary" disabled={!receiverValid || !isPaused || blocked} onClick={() => submitRelaySecond(true)}>继续传向{BASE_LABEL[selectedBase]}</button>
-                    <button type="button" onClick={() => { setRelayDraft(null); setThrowMode('direct'); setNotice('已取消接应计划，可按直传重新安排。'); }}>取消接应计划</button>
+                    <button type="button" className="tt-primary" disabled={!legalReceivers.some((fielder) => fielder.id === finalTargetReceiver) || !isPaused || blocked} onClick={() => submitRelaySecond(true)}>继续传向{BASE_LABEL[finalTargetBase]}</button>
+                    <button type="button" onClick={() => { resetRelayPlan(); setNotice('已取消接应计划并恢复直传；局面不变。'); }}>取消接应计划</button>
                   </div>
                 </>
+                ) : (
+                  <div className="tt-rule-card" aria-label="接应计划失效">
+                    <strong>接应计划已失效</strong>
+                    <p className="tt-hint">首段球权已改变或已安排其他传球，不能重复执行接应。请取消后重新安排一次。</p>
+                    <button type="button" onClick={() => { resetRelayPlan(); setNotice('已清除失效的接应计划并恢复直传。'); }}>清除接应计划</button>
+                  </div>
+                )
               ) : (
                 <div className="tt-row">
-                  <button type="button" className="tt-primary" disabled={throwMode === 'relay' ? !(isPaused && !blocked && session.status !== 'ended' && relayFielderId && relayFielderId !== receiverId && receiverValid && relayPointResolved) : !canConfirmThrow} onClick={() => { if (throwMode === 'direct') submitThrow(true); else submitRelayFirst(true); }}>{throwMode === 'relay' ? '传给接应' : '开始传球'}</button>
+                  <button type="button" className="tt-primary" disabled={throwMode === 'relay' ? !(isPaused && !blocked && session.status !== 'ended' && relayFielderId && relayFielderId !== receiverId && receiverValid && relayPointResolved) : !canConfirmThrow} onClick={() => { if (throwMode === 'direct') submitThrow(true); else submitRelayFirst(true); }}>{throwMode === 'relay' ? '传给接应（最终目标已锁定）' : '开始传球'}</button>
                 </div>
               )}
               <details className="tt-more">
@@ -1384,10 +1555,10 @@ export default function TacticsApp() {
                     ))}
                   </div>
                 ) : null}
-                <button type="button" disabled={throwMode === 'relay' ? !(relayAwaiting ? (isPaused && !blocked && receiverValid) : (isPaused && !blocked && session.status !== 'ended' && relayFielderId && relayFielderId !== receiverId && receiverValid && relayPointResolved)) : !canConfirmThrow} onClick={() => { if (throwMode === 'relay') { if (relayAwaiting) submitRelaySecond(false); else submitRelayFirst(false); } else submitThrow(false); }}>仅安排（保持暂停）</button>
+                <button type="button" disabled={throwMode === 'relay' ? (relayDraft ? !relayAwaiting || !(isPaused && !blocked && legalReceivers.some((fielder) => fielder.id === finalTargetReceiver)) : !(isPaused && !blocked && session.status !== 'ended' && relayFielderId && relayFielderId !== receiverId && receiverValid && relayPointResolved)) : !canConfirmThrow} onClick={() => { if (throwMode === 'relay') { if (relayDraft) submitRelaySecond(false); else submitRelayFirst(false); } else submitThrow(false); }}>仅安排（保持暂停）</button>
               </details>
 
-              <button type="button" className="tt-clear-plan" onClick={() => { setRelayDraft(null); setRelayPoint(null); setRelayFielderId(''); setThrowMode('direct'); setReceivePoint(null); setPickMode(null); setSelectedFielder(null); setThrowPlanError(null); setThrowEditor(null); setNotice('未执行方案已清空，局面不变。'); }}>清空方案</button>
+              <button type="button" className="tt-clear-plan" onClick={() => { resetRelayPlan(); setSelectedFielder(null); setThrowPlanError(null); setNotice('未执行方案已清空，局面不变。'); }}>清空方案</button>
               {throwBlockReason ? <p className="tt-hint">{throwBlockReason}</p> : null}
             </>
           ) : (
@@ -1459,7 +1630,7 @@ export default function TacticsApp() {
             trajectory={trajectory}
             hit={setup.hit}
             pickMode={pickMode}
-            onPickPoint={(point) => { if (pickMode === 'relay') { setRelayPoint(point); setNotice('已选择自定义接应位置。'); setThrowEditor(null); } else { setReceivePoint(point); setNotice('目标位置已选择。'); setThrowEditor('player'); } setPickMode(null); }}
+            onPickPoint={(point) => { if (pickMode === 'relay') { setRelayPoint(point); setNotice('已选择自定义接应位置。'); setThrowEditor(null); } else { setReceivePoint(point); setNotice('目标位置已选择。'); setThrowEditor('player'); if (relayAwaiting && relayDraft && session) { try { setRelayDraft(retargetRelayDraft(relayDraft, session, { receiverId: finalTargetReceiver, receivePoint: point, targetBase: relayTargetBaseAt(point, bases, relayDraft.targetBase) })); } catch (error) { setThrowPlanError((error as Error).message); } } } setPickMode(null); }}
             pendingPoint={throwMode === 'relay' && !relayAwaiting ? relayPointResolved : receivePoint}
             pendingTarget={pendingEdit ? { id: pendingEdit.fielderId, point: pendingEdit.point } : null}
           />
@@ -1482,6 +1653,7 @@ export default function TacticsApp() {
                 previewing={previewOn}
                 showParameters={false}
                 lockMode={false}
+                onOpenParameters={() => setTab('params')}
               />
             ) : (
               <div><p className="tt-hint">当前局面已开始；切换模式需要新建训练情景。</p><button type="button" onClick={()=>requestReplace('新建牵制训练，当前局面请先保存',()=>{setPlaying(false);setSession(null);sessionRef.current=null;setSetup(makeSetup({mode:'pickoff',config:setup.config,automaticOuts:true,pickoffDiveSpeed:8,runners:[{originBase:'first',leadOff:4,route:'direct',targetBase:'second'}]}));setRelayDraft(null);setPickMode(null);setPendingEdit(null);setReceivePoint(null);setTab('setup');})}>新建牵制训练</button><button type="button" onClick={() => requestReplace('新建盗垒训练，当前局面请先保存',()=>{setPlaying(false);setSession(null);sessionRef.current=null;setSetup({...setup,mode:'steal'});setRelayDraft(null);setPickMode(null);setReceivePoint(null);setPendingEdit(null);setTab('setup');})}>新建盗垒训练</button></div>
@@ -1528,8 +1700,22 @@ export default function TacticsApp() {
                   })}
                 </div>
                 <label className="tt-review-label">查看方案<select aria-label="复盘查看方案" value={session.currentBranch} disabled={blocked || storageBusy || (!isPaused && session.status !== 'ended')} onChange={event=>{try{const next=switchBranch(session,event.target.value);setSession(next);sessionRef.current=next;setRelayDraft(null);setRelayPoint(null);if(next.setup)setSetup(next.setup);}catch(error){setNotice((error as Error).message);}}}>{Object.entries(session.branches).map(([id,branch])=><option key={id} value={id}>{branch.name}</option>)}</select></label>
-                <details className="tt-review-decisions"><summary>本方案的指令记录 · {session.actions.length} 条</summary>{session.actions.length ? <ol>{session.actions.map(action=><li key={action.id}><time>{formatClock(action.time)}</time><span>{{runnerAuto:'恢复自动跑垒',fielderAuto:'恢复自动跑位',fielderTarget:'手动接管跑位',chase:'持球追击',stopChase:'停止追击',throw:'安排传球',catch:'确认接住',drop:'确认漏接',hold:'跑者停下',continue:'继续跑垒',retarget:'更改跑垒目标',return:'返回垒包',runnerOut:'确认跑者出局',homeRun:'确认全垒打',plateAppearanceEnd:'结束打席',stopAtNextBase:'下一垒停'}[action.kind] ?? action.kind}{typeof action.payload.receiverId === 'string' ? ` → ${action.payload.receiverId}` : ''}{typeof action.payload.runnerId === 'string' ? ` · ${runnerLabel(action.payload.runnerId)}` : ''}{action.kind==='runnerOut'?` · ${{force:'封杀',tag:'触杀',catch:'接杀',appeal:'返垒申诉'}[String(action.payload.reason)]??'出局'}`:''}</span></li>)}</ol> : <p className="tt-hint">尚未下达临场指令。</p>}</details>
+                <details className="tt-review-decisions"><summary>本方案的指令记录 · {session.actions.length} 条</summary>{session.actions.length ? <ol>{session.actions.map(action=><li key={action.id}><time>{formatClock(action.time)}</time><span>{{runnerAuto:'恢复自动跑垒',fielderAuto:'恢复自动跑位',fielderTarget:'手动接管跑位',chase:'持球追击',stopChase:'停止追击',throw:'安排传球',catch:'确认接住',drop:'确认漏接',hold:'跑者停下',continue:'继续跑垒',retarget:'更改跑垒目标',return:'返回垒包',runnerOut:'确认跑者出局',homeRun:'确认全垒打',plateAppearanceEnd:'结束打席',stopAtNextBase:'下一垒停',rundownAuto:'恢复自动夹杀'}[action.kind] ?? action.kind}{typeof action.payload.receiverId === 'string' ? ` → ${action.payload.receiverId}` : ''}{typeof action.payload.runnerId === 'string' ? ` · ${runnerLabel(action.payload.runnerId)}` : ''}{action.kind==='runnerOut'?` · ${{force:'封杀',tag:'触杀',catch:'接杀',appeal:'返垒申诉'}[String(action.payload.reason)]??'出局'}`:''}</span></li>)}</ol> : <p className="tt-hint">尚未下达临场指令。</p>}</details>
 
+                {session.state.rules?.autoRundownLog?.length ? (
+                  <details className="tt-review-decisions">
+                    <summary>自动夹杀记录 · {session.state.rules.autoRundownLog.length} 条</summary>
+                    <ol>
+                      {session.state.rules.autoRundownLog.map((entry, index) => (
+                        <li key={`${entry.time}-${index}`}>
+                          <time>{formatClock(entry.time)}</time>
+                          <span>自动：{entry.throwerId} → {entry.receiverId}（{BASE_LABEL[entry.endpoint]}端） · {entry.reason}</span>
+                        </li>
+                      ))}
+                    </ol>
+                    <p className="tt-hint">自动传球只记录实际下达的一次；每次接稳后重新判断，不按渲染帧堆积。</p>
+                  </details>
+                ) : null}
               </div>
             ) : <p className="tt-review-empty">开始一轮推演后，这里会记录关键暂停点。也可以到“存档管理”打开已有局面。</p>}
 
@@ -1672,6 +1858,7 @@ export default function TacticsApp() {
           <section ref={nextModalRef} className="tt-modal" role="dialog" aria-modal="true" aria-label="确认下一打席跑者" tabIndex={-1}>
             <h3>确认下一打席跑者</h3>
             {nextError ? <p className="tt-error" role="alert">{nextError}</p> : null}
+            {playStatus && !playStatus.natural ? <p className="tt-end-warning" role="note">这是提前结束：{playStatus.detail} 请逐位确认真实落位，不会自动吸附或把跑者送回起跑垒。</p> : null}
             <p className="tt-hint">逐位确认落垒或已得分；不会自动吸附，也不会把跑者送回起跑垒。已得分仅移除跑者，不做比分统计。</p>
             {session.state.runners.length === 0 ? <p>没有存活跑者。</p> : (
               <ul className="tt-next-list">
@@ -1714,10 +1901,44 @@ export default function TacticsApp() {
           blocked={blocked}
           pendingCatch={pendingCatch !== null}
           speed={speed}
+          status={playStatus ? (
+            playStatus.flow === 'settled' ? `已自然完成${playStatus.batterOut ? ' · 打者出局' : ''}`
+              : playStatus.flow === 'thirdOut' ? '三出局 · 半局结束'
+                : playStatus.flow === 'pending' ? `待处理 · ${playStatus.pending[0] ?? '请先处理'}`
+                  : `进行中 · ${playStatus.live[0] ?? '球/跑者仍在运动'}`
+          ) : null}
+          endControl={session && playStatus ? (
+            isHomeRunCandidate(session) ? (
+              <button type="button" className="tt-end-button" disabled={blocked || storageBusy || replayBusy || nextBatterBusy} onClick={() => { try { const next = confirmHomeRun(session); setSession(next); sessionRef.current = next; setPlaying(false); setRelayDraft(null); setPickMode(null); setPendingEdit(null); setNotice('全垒打已确认并记录得分；可进入下一打者。'); } catch (error) { setNotice((error as Error).message); } }}>确认全垒打</button>
+            ) : playStatus.flow === 'thirdOut' ? (
+              <button type="button" className="tt-end-button" onClick={() => requestReplace('准备新半局，当前记录请先保存', () => { setPlaying(false); setSession(null); sessionRef.current = null; setSetup({ ...setup, name: '新半局训练', outs: 0, strikes: 0, runners: [] }); setRelayDraft(null); setPickMode(null); setPendingEdit(null); setReceivePoint(null); setTab('setup'); })}>准备新半局</button>
+            ) : (
+              <button
+                type="button"
+                ref={nextEntryRef}
+                className="tt-end-button"
+                aria-label={playStatus.natural ? '确认跑者落位并进入下一打者' : '提前结束本次攻防并确认跑者落位'}
+                title={playStatus.detail}
+                disabled={!playStatus.canOpenNextBatter || nextBatterBusy || blocked || pendingEdit !== null || pickMode !== null || storageBusy || replayBusy}
+                onClick={() => {
+                  setNextError(null);
+                  setNextAssignments({});
+                  if (session && (session.status === 'running' || !session.state.paused)) {
+                    const paused = pauseSession(sessionRef.current ?? session);
+                    sessionRef.current = paused;
+                    setSession(paused);
+                    setPlaying(false);
+                  }
+                  setNextBatterOpen(true);
+                }}
+              >
+                {playStatus.natural ? '确认落位' : '提前结束'}
+              </button>
+            )
+          ) : undefined}
           onStart={start}
-          onPlay={() => { setPlaying(true); if (session?.state.paused) setSession(resumeSession(session)); }}
+          onPlay={() => { setPlaying(true); if (session?.state.paused) setSession(resumeSession(session)); setNotice('继续播放；出现接球/传球等关键事件会自动暂停。'); }}
           onPause={pause}
-          onNext={nextEvent}
           onPrevious={goPreviousPause}
           onReplay={replayCurrent}
           replayAvailable={Boolean(session?.setup)}

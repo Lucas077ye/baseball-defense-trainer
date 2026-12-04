@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 
-export const BETA_VERSION = '0.1.0-beta.29';
+export const BETA_VERSION = '0.1.0-beta.32';
 export default function BetaGuide({ context, onProblem }: { context: string; onProblem:(description:string)=>string }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [description, setDescription] = useState('');
@@ -13,15 +13,15 @@ export default function BetaGuide({ context, onProblem }: { context: string; onP
     setNotice('反馈文件已生成，请连同截图或局面 JSON 发给组织者；不会自动提交。');
   };
   return <>
-    <button className="tt-beta-open" type="button" onClick={() => dialog.current?.showModal()}>内测 beta.29 · 指引</button>
+    <button className="tt-beta-open" type="button" onClick={() => dialog.current?.showModal()}>内测 beta.32 · 指引</button>
     <dialog ref={dialog} className="tt-beta-dialog" aria-labelledby="tt-beta-title">
       <div className="tt-beta-heading"><h2 id="tt-beta-title">首次内测指引</h2><button type="button" autoFocus onClick={() => dialog.current?.close()}>关闭</button></div>
-      <p className="tt-beta-version">版本 {BETA_VERSION} · 2026-12-02</p>
+      <p className="tt-beta-version">版本 {BETA_VERSION} · 2026-12-04</p>
       <p>这次先体验操作是否顺手、推演是否符合预期。数值是训练预设，接球由你确认；启用规则辅助时可自动判定部分出局。“准备”中有六个训练案例。</p>
       <h3>用 10 分钟走一遍</h3>
       <ol>
         <li>准备：选择打者“一垒停”或“连续二垒”，调整出局数、站位或出球参数。</li>
-        <li>开始后点“下一事件”，出现接球机会时选择“接住”或“漏接”。</li>
+        <li>开始后自动播放；出现接球机会或关键事件时自动暂停，选择“接住”或“漏接”。需要细看时用底栏“暂停”。</li>
         <li>持球后选择目标垒和接球队员，点“开始传球”；需要接应时先选接应队员。每段接稳后暂停。</li>
         <li>暂停时调整跑者即转为手动；点“恢复自动”交回系统。必要时人工确认出局。点“重演本局”再试一个选择，原推演会保留。</li>
         <li>在“复盘”命名保存，刷新并重新打开；再导出 JSON 备份或发给教练。</li>

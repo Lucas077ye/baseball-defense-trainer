@@ -124,7 +124,10 @@ function rk4Step(state: State, h: number, dragK: number, gravity: number): State
 
 /** 本步内 z(t) = 0 的向下穿越时刻（0 < s ≤ h），无则返回 null。 */
 function landingOffset(state: State, h: number, dragK: number, gravity: number): number | null {
-  if (state.position.z <= 0) return 0;
+  // z=0 且上升：不能直接返回 null，必须求本步内的下降正根（微小起跳也要落地）。
+  // 只忽略 t=0 的起跳根；z<0 或 z=0 且向下时立即触地。
+  if (state.position.z < 0) return 0;
+  if (state.position.z === 0 && state.velocity.z <= 0) return 0;
   const a0 = acceleration(state.velocity, dragK, gravity);
   const z0 = state.position.z;
   const vz = state.velocity.z;
@@ -138,7 +141,7 @@ function landingOffset(state: State, h: number, dragK: number, gravity: number):
   if (discriminant < 0) return null;
   const root = Math.sqrt(discriminant);
   const candidates = [(-vz - root) / az, (-vz + root) / az]
-    .filter((s) => Number.isFinite(s) && s >= 0 && s <= h)
+    .filter((s) => Number.isFinite(s) && s > 1e-12 && s <= h)
     .sort((a, b) => a - b);
   return candidates.length > 0 ? candidates[0] : null;
 }
@@ -157,7 +160,7 @@ export function simulateFlight(options: FlightOptions): FlightResult {
 
   samples.push({ time: 0, position: state.position, velocity: state.velocity });
 
-  if (position.z <= 0) {
+  if (position.z <= 0 && velocity.z <= 0) {
     return {
       samples,
       landing: { time: 0, position: { ...position, z: 0 }, velocity },

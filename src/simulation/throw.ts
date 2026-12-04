@@ -12,6 +12,7 @@ import {throwDecay,positionThrowSpeed} from '../domain/config';
 //   `throwerMoveTime` / `receiverMoveTime` / `prepTime` / `flightDuration` 是持续时间。
 
 import { baseCoordinates, distance, type Vec2 } from '../domain/geometry';
+import {endpointOfPosition, prepareRundownRoles, rundownEnds} from './rundown';
 import {
   commit,
   fielderPositionAt,
@@ -278,6 +279,7 @@ export function issueThrowCommand(state: AdvanceState, input: IssueThrowInput): 
   if (!receiver) throw new RangeError(`找不到接应者：${input.receiverId}`);
   if (receiver.id === thrower.id) throw new RangeError('出手者与接应者不能相同');
 
+  const rundownChase = Boolean(state.rules?.chaseRunnerId);
   const plan = planThrow({
     throwerPosition: fielderPositionAt(thrower, state.time),
     receiverPosition: fielderPositionAt(receiver, state.time),
@@ -293,7 +295,8 @@ export function issueThrowCommand(state: AdvanceState, input: IssueThrowInput): 
     timing: { ...state.throwConfig, turnTime:relayTurnTime(state,thrower.id,input.receivePoint),...input.timing },
     anticipateReceiver:state.throwConfig.anticipateReceiver,
     receiverReadyMargin:state.throwConfig.receiverReadyMargin,
-    throwerMoveTarget: input.throwerMoveTarget,
+    // 夹杀中“随时传球”必须从点击时的真实位置出手；不能继承旧追球目标让出手者先跑过去。
+    throwerMoveTarget: rundownChase ? undefined : input.throwerMoveTarget,
   });
 
   const issued = nextCommandId(state, thrower.id);
@@ -320,16 +323,28 @@ export function issueThrowCommand(state: AdvanceState, input: IssueThrowInput): 
     paused: false,
     pauseReason: null,
   };
-    // 首次牵制仍由投手补原垒；后续夹杀传球采用退出通道后随传球轮转。
-    if(state.rules?.chaseRunnerId && state.receivedThrow){
-      const bases=baseCoordinates(state.field),origin=state.rules.origins[state.rules.chaseRunnerId];
-      const back=origin==='second'?'second':'first',front=back==='first'?'second':'third';
-      const base=distance(plan.receivePoint,bases[back])<distance(plan.receivePoint,bases[front])?back:front;
-      const dx=(bases[front].x-bases[back].x)/state.field.baseDistance,dy=(bases[front].y-bases[back].y)/state.field.baseDistance;
-      const signed=(plan.releasePosition.x-bases[back].x)*(-dy)+(plan.releasePosition.y-bases[back].y)*dx;
-      // 保持出手位置所在一侧，不能为进入接替通道横穿跑垒线。
-      const offset=signed<0?Math.min(0,-2-signed):Math.max(0,2-signed);
-      withThrow={...withThrow,rules:{...state.rules,rundownRotations:{...state.rules.rundownRotations,[thrower.id]:{base,exit:{x:plan.releasePosition.x-dy*offset,y:plan.releasePosition.y+dx*offset},phase:'exit',releaseTime:plan.releaseTime}}}};
+    // 初始 P 牵制传球不进入轮转；真正开始的夹杀（含普通击球接住后的首传）都按
+    // 传球者固定原端轮转。旧档若已有轮转，也继续沿旧记录行动。
+    if(state.rules?.chaseRunnerId &&
+      (state.rules.rundownStarted || state.receivedThrow || state.lastCatch !== null || state.rules.rundownRotations)) {
+      const ends=rundownEnds(state,state.rules.chaseRunnerId);
+      const bases=baseCoordinates(state.field);
+      const fallback=endpointOfPosition(thrower.position,ends);
+      const assigned=state.rules.rundownRoles?.[thrower.id]?.base;
+      const base=assigned??fallback;
+      if(base!==null&&base!==undefined){
+        const dx=(bases[ends.front].x-bases[ends.back].x)/state.field.baseDistance;
+        const dy=(bases[ends.front].y-bases[ends.back].y)/state.field.baseDistance;
+        const side={x:-dy,y:dx};
+        const signed=(plan.releasePosition.x-bases[ends.back].x)*side.x+(plan.releasePosition.y-bases[ends.back].y)*side.y;
+        // 保持出手位置所在一侧，先退出跑垒线通道，再从原端后方补位，避免横穿跑者。
+        const direction=signed<0?-1:1;
+        const exit={x:plan.releasePosition.x+side.x*2*direction,y:plan.releasePosition.y+side.y*2*direction};
+        const roles=state.rules.rundownRoles??prepareRundownRoles(state,state.rules.chaseRunnerId);
+        withThrow={...withThrow,rules:{...state.rules,
+          rundownRoles:roles,
+          rundownRotations:{...state.rules.rundownRotations,[thrower.id]:{base,exit,phase:'exit',releaseTime:plan.releaseTime}}}};
+      }
     }
     // 返回时就按当前时刻所属阶段给出归属（通常为释放前 → 出手者）
   return { ...withThrow, ballOwner: throwOwnerAt(withThrow, withThrow.time) };

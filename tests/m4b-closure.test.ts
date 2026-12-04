@@ -53,7 +53,7 @@ test('M4-C2 高飞球（40°/38 m/s）外野实际移动并出现接球机会', 
   assert.equal(cf.targetKind, 'auto');
 });
 
-test('M4-C3 漏接恢复：至少 3 秒且追到球旁/完成处理后取球', () => {
+test('M4-C3 漏接恢复：短拾球控球 + 追到球旁后取球（不再固定 3 秒）', () => {
   const setup = makeSetup({ mode: 'hit' });
   const start = startScenario(setup, { id: 'drop-recovery' });
   const caught = untilPause(start, 'catchChoice');
@@ -68,7 +68,7 @@ test('M4-C3 漏接恢复：至少 3 秒且追到球旁/完成处理后取球', (
   assert.ok(dropped.state.recovery, '漏接后进入恢复状态');
   const startedAt = dropped.state.recovery!.startedAt;
   const minDelay = dropped.state.recovery!.minDelay;
-  assert.ok(minDelay >= 3);
+  assert.ok(minDelay < 3, '拾球控球耗时是短预设，不再固定 3 秒');
 
   let current = dropped;
   for (let guard = 0; guard < 400; guard += 1) {

@@ -136,9 +136,16 @@ test('M5-P5 漏接未取得球权仍追球，恢复完成才停止；读档一�
   const handlerStart = fielderPositionAt(handler, dropped.state.time);
 
   let current = resumeSession(dropped);
-  current = advanceSession(current, current.state.time + 1);
+  current = advanceSession(current, current.state.time + 0.2);
   const moving = current.state.fielders.find((item) => item.id === handlerId)!;
-  assert.ok(distance(fielderPositionAt(moving, current.state.time), handlerStart) > 0.01, '漏接恢复中应继续移动');
+  if (current.state.recovery?.contactAt !== undefined) {
+    // 已实际接触：拾球者从接触点停下完成控球，不能再被旧目标带走。
+    assert.deepEqual(moving.target, fielderPositionAt(moving, current.state.time));
+    assert.ok(current.state.ball?.control, '接触后球应被控住');
+    assert.equal(current.state.ballOwner, null, '拾球控球完成前不持球');
+  } else {
+    assert.ok(distance(fielderPositionAt(moving, current.state.time), handlerStart) > 0.01, '漏接恢复中应继续移动');
+  }
 
   for (let guard = 0; guard < 300; guard += 1) {
     if (current.state.pauseReason === 'recoveryComplete') break;

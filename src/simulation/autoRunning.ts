@@ -11,6 +11,8 @@ import {predictedHandlingPoint} from './tactics';
 import {planThrow} from './throw';
 import {adoptPath,commit,nextCommandId,recordTraveledSegment,rollbackAt} from './advance';
 import {linePath} from './path';
+import {applyRundownTurn,consumeRundownTravel,ensureRundownState} from './rundown';
+import {rundownConfigOf} from '../domain/config';
 const order:RunnerBaseName[]=['home','first','second','third'];
 const visits=new WeakMap<object,ReturnType<typeof basesOnPath>>();
 const SAFETY=.75; // Training margin, not a calibrated probability.
@@ -34,20 +36,28 @@ export function planAutomaticRunners(input:AdvanceState):AdvanceState {
  for(const id of input.runners.map(r=>r.id)){
   if(meta.manualIds.includes(id))continue;
   const r=s.runners.find(r=>r.id===id)!;const reason=(v:string)=>{meta.reasons[id]=v;};
-  if(s.rules?.chaseRunnerId===id && (s.receivedThrow||s.rules.rundownRotations)){
+  if(s.rules?.chaseRunnerId===id && (s.receivedThrow||s.rules.rundownRotations||s.rules.rundownStarted)){
    const origin=s.rules.origins[id],back=origin==='second'?'second':'first',front=back==='first'?'second':'third';
-   const p=runnerPositionAt(r,s.time),owner=s.fielders.find(f=>f.id===(s.throw?.receiverId??s.ballOwner));
+   const config=rundownConfigOf(s.rundownConfig);
+   s=ensureRundownState(consumeRundownTravel(s,id,s.time),id);
+   const runner=s.runners.find(item=>item.id===id)!;
+   const p=runnerPositionAt(runner,s.time),owner=s.fielders.find(f=>f.id===(s.throw?.receiverId??s.ballOwner));
    const reactAt=s.throw?s.throw.plan.releaseTime+.2:(s.ball?.throwPlan?.arriveTime??0)+.2;
-   if(!owner||s.time<reactAt||r.command==='hold'||(s.throw&&runnerEndTime(r)+.3<s.throw.plan.arriveTime)){reason('夹杀：观察交球，维持当前方向');continue;}
+   if(!owner||s.time<reactAt||runner.command==='hold'||(s.throw&&runnerEndTime(runner)+.3<s.throw.plan.arriveTime)){reason('夹杀：观察交球，维持当前方向');continue;}
    if(distance(p,bases[back])<.15||distance(p,bases[front])<.15){reason('已到垒，停止夹杀反应');continue;}
    const q=s.throw?.plan.receivePoint??fielderPositionAt(owner,s.time),dx=bases[front].x-bases[back].x,dy=bases[front].y-bases[back].y;
    const ahead=((q.x-p.x)*dx+(q.y-p.y)*dy)/s.field.baseDistance;
-   if(ahead>.75&&!activeReturn(r,s.time)){
-    apply(returnToBaseAtPause({...s,paused:true},id,back));reason('前端持球封住去路，转身返垒');
-   }else if(ahead<-.75&&activeReturn(r,s.time)){
-    const recorded=recordTraveledSegment(r,s.time),rollback=rollbackAt(r,s.time),issued=nextCommandId(s,id);
+   const previous=s.rules?.rundownTurn?.[id];
+   const canTurn=!previous||s.time-previous.at>=config.minTurnInterval-1e-9;
+   const returning=activeReturn(runner,s.time);
+   // 只在明确被持球端封住且已过最短驻留时间时转身，避免阈值附近无限振荡。
+   if(ahead>1.1&&!returning&&canTurn){
+    apply(applyRundownTurn(returnToBaseAtPause({...s,paused:true},id,back),id,-1,s.time));reason('前端持球封住去路，转身返垒');
+   }else if(ahead<-1.1&&returning&&canTurn){
+    const recorded=recordTraveledSegment(runner,s.time),rollback=rollbackAt(runner,s.time),issued=nextCommandId(s,id);
     const changed=adoptPath(recorded,s.time,linePath(p,bases[front]),{commandId:issued.commandId});
-    apply(commit(issued.state,{...changed,rollback,runProfile:changed.runProfile?{...changed.runProfile,initialSpeed:0}:undefined}));reason('返垒端持球封住去路，再次转向前位垒');
+    const forward=commit(issued.state,{...changed,rollback,runProfile:changed.runProfile?{...changed.runProfile,initialSpeed:0}:undefined});
+    apply(applyRundownTurn(forward,id,1,s.time));reason('返垒端持球封住去路，再次转向前位垒');
    }else reason('夹杀：保持远离持球者的方向');
    continue;
   }

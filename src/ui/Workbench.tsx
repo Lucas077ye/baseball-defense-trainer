@@ -43,11 +43,14 @@ export function FooterControls(props: {
   readonly onStart: () => void;
   readonly onPlay: () => void;
   readonly onPause: () => void;
-  readonly onNext: () => void;
   readonly onPrevious: () => void;
   readonly onReplay: () => void;
   readonly replayAvailable: boolean;
   readonly onSpeed: (speed: number) => void;
+  /** 固定金色结束入口；与继续/暂停/回退同一紧凑操作行。 */
+  readonly endControl?: ReactNode;
+  /** 一行短状态；长说明放确认弹窗或可展开区域。 */
+  readonly status?: ReactNode;
 }) {
   const {
     playing,
@@ -63,49 +66,55 @@ export function FooterControls(props: {
     onStart,
     onPlay,
     onPause,
-    onNext,
     onPrevious,
     onReplay,
     replayAvailable,
     onSpeed,
+    endControl,
+    status,
   } = props;
   return (
     <div className="tt-footer-inner">
-      {!hasSession || setupMode ? (
-        <button type="button" className="tt-primary tt-control-main" onClick={onStart} aria-label="开始比赛">开始</button>
-      ) : (
-        <>
-          <button
-            type="button"
-            className="tt-primary tt-control-main"
-            onClick={onPlay}
-            disabled={playing || ended || blocked || pendingCatch}
-            aria-label="播放或继续"
-          >
-            继续
-          </button>
-          <button type="button" onClick={onPause} disabled={!running || paused || ended} aria-label="暂停">暂停</button>
-          <button type="button" onClick={onNext} disabled={ended || pendingCatch || blocked} aria-label="下一事件"><span className="tt-next-long">下一事件</span><span className="tt-next-short">下一步</span></button>
-          <button type="button" onClick={onPrevious} aria-label="上一暂停点">回退</button>
-        </>
-      )}
-      <button
-        type="button"
-        onClick={onReplay}
-        disabled={!replayAvailable || replayBusy}
-        aria-label="重演本局"
-        className="tt-replay"
-      >
-        <span className="tt-replay-long">重演本局</span><span className="tt-replay-short">重演</span>
-      </button>
-      {hasSession ? (
-        <label className="tt-speed">
-          倍率
-          <select value={speed} onChange={(event) => onSpeed(Number(event.target.value))} aria-label="播放倍率">
-            {[0.5, 1, 2, 4].map((value) => <option key={value} value={value}>{value}×</option>)}
-          </select>
-        </label>
-      ) : null}
+      {status ? <div className="tt-footer-status" role="status">{status}</div> : null}
+      <div className="tt-footer-main">
+        {!hasSession || setupMode ? (
+          <button type="button" className="tt-primary tt-control-main" onClick={onStart} aria-label="开始比赛">开始</button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="tt-primary tt-control-main"
+              onClick={onPlay}
+              disabled={playing || ended || blocked || pendingCatch}
+              aria-label="播放或继续"
+            >
+              继续
+            </button>
+            <button type="button" onClick={onPause} disabled={!running || paused || ended} aria-label="暂停">暂停</button>
+            <button type="button" onClick={onPrevious} aria-label="上一暂停点">回退</button>
+            {endControl}
+          </>
+        )}
+      </div>
+      <div className="tt-footer-side">
+        <button
+          type="button"
+          onClick={onReplay}
+          disabled={!replayAvailable || replayBusy}
+          aria-label="重演本局"
+          className="tt-replay"
+        >
+          <span className="tt-replay-long">重演本局</span><span className="tt-replay-short">重演</span>
+        </button>
+        {hasSession ? (
+          <label className="tt-speed">
+            倍率
+            <select value={speed} onChange={(event) => onSpeed(Number(event.target.value))} aria-label="播放倍率">
+              {[0.5, 1, 2, 4].map((value) => <option key={value} value={value}>{value}×</option>)}
+            </select>
+          </label>
+        ) : null}
+      </div>
     </div>
   );
 }

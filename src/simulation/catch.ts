@@ -26,8 +26,9 @@ import {
   type CatchOpportunity,
   type FielderBody,
 } from './advance';
-import { ballStateAt, ballStopTime, ballTouchdownTime } from './ball';
+import { ballRollStartTime, ballStateAt, ballStopTime, ballTouchdownTime } from './ball';
 import { isOutfieldPosition } from './tactics';
+import { horizontalSpeed } from './flight';
 
 /** 同批容差（与 timeline 的 1e-6 s 一致）。 */
 export const CATCH_BATCH_TOLERANCE = 1e-6;
@@ -175,13 +176,18 @@ function distanceAt(ball: BallBody, fielder: FielderBody, time: number): number 
   return Math.hypot(ballState.position.x - fielderState.x, ballState.position.y - fielderState.y);
 }
 
-/** 球的水平速度上界（阻力只会让它变小，触地后按地面初速）。 */
+/** 球的水平速度上界（阻力只会让它变小，触地后按地面初速；弹跳段单独取上界）。 */
 function ballSpeedBound(ball: BallBody): number {
   const ground = ball.roll.initialSpeed;
   if (!ball.flight) return ground;
   const first = ball.flight.samples[0];
   const launch = Math.hypot(first.velocity.x, first.velocity.y);
-  return Math.max(ground, launch);
+  let bound = Math.max(ground, launch);
+  for (const bounce of ball.bounces ?? []) {
+    const sample = bounce.flight.samples[0];
+    bound = Math.max(bound, horizontalSpeed(sample.velocity));
+  }
+  return bound;
 }
 
 /**
@@ -202,10 +208,20 @@ function heightWindows(
     }
   }
 
-  // 地面段（z = 0）从触地时刻开始；即使球已停止也保留这一瞬间。
-  const touchdown = ballTouchdownTime(ball);
-  if (touchdown <= horizon + 1e-12) {
-    windows.push({ from: touchdown, to: horizon });
+  // 弹跳段仍是空中球：每段弧线单独取高度窗口；不能把首次触地后的整段时间当 z=0。
+  for (const bounce of ball.bounces ?? []) {
+    for (const relative of flightValidIntervals(bounce.flight, maxHeight)) {
+      windows.push({
+        from: ball.startTime + bounce.startOffset + relative.from,
+        to: ball.startTime + bounce.startOffset + relative.to,
+      });
+    }
+  }
+
+  // 地面段（z = 0）只从最终滚动开始时刻起；弹跳期间不按滚地球处理。
+  const rollStart = ballRollStartTime(ball);
+  if (rollStart <= horizon + 1e-12) {
+    windows.push({ from: rollStart, to: horizon });
   }
 
   const clipped = windows
@@ -280,8 +296,10 @@ export interface CatchDecision {
   readonly opportunityId: string;
   readonly fielderId: string;
   readonly result: 'catch' | 'drop';
-  /** 漏接后的恢复最低延迟（秒），默认 3。 */
+  /** 旧存档语义：漏接后的最低延迟（秒），缺省 0.35。 */
   readonly recoveryMinDelay?: number;
+  /** 新恢复流程：实际接触后的拾球控球耗时（秒）。 */
+  readonly recoveryPickupTime?: number;
 }
 
 /**
@@ -346,7 +364,9 @@ export function decideCatch(state: AdvanceState, decision: CatchDecision): Advan
       recovery: {
         ballCommandId: pending.ballCommandId,
         handlerId: protector?.id ?? decision.fielderId,
-        minDelay: decision.recoveryMinDelay ?? 3,
+        minDelay: decision.recoveryMinDelay ?? 0.35,
+        // 旧调用/旧存档未提供 pickupTime 时保持旧恢复语义（最低等待+实际接触）。
+        ...(decision.recoveryPickupTime !== undefined ? { pickupTime: decision.recoveryPickupTime } : {}),
         startedAt: state.time,
       },
     };

@@ -1,6 +1,6 @@
 import {validateAutoRun} from '../simulation/autoRunState';
 import {validateFakeReadDelay} from '../simulation/fakeRead';
-import {validateThrowExtras,type ThrowConfig} from '../domain/config';
+import {validateRundownConfig,validateThrowExtras,type ThrowConfig} from '../domain/config';
 import {validateRunProfile,type RunProfile} from '../simulation/runMotion';
 // 存档状态逐字段校验（M4-B1）：decode 的唯一校验入口。
 //
@@ -9,11 +9,13 @@ import {validateRunProfile,type RunProfile} from '../simulation/runMotion';
 
 import type {
   AdvanceState,
+  BallBody,
   FielderBody,
   RunnerBody,
   RunnerOutRecord,
   TraveledSegment,
 } from '../simulation/advance';
+import { ballStateAt } from '../simulation/ball';
 import type { ArcPath } from '../simulation/path';
 import { runnerPositionAt } from '../simulation/advance';
 import type { PositionId } from '../types';
@@ -67,6 +69,46 @@ export function validateState(state: AdvanceState): AdvanceState {
         point(r.exit,'夹杀退出点');number(r.releaseTime,'夹杀释放时间',0);
       }
     }
+    if(rules.rundownStarted!==undefined)boolean(rules.rundownStarted,'rundownStarted');
+    if(rules.autoRundown!==undefined)boolean(rules.autoRundown,'autoRundown');
+    if(rules.rundownManual!==undefined)boolean(rules.rundownManual,'rundownManual');
+    if(rules.autoRundownLog!==undefined){
+      const log=array(rules.autoRundownLog,'自动夹杀记录');
+      if(log.length>50)throw new RangeError('自动夹杀记录超过 50 条');
+      const fielderIds=new Set(array(record.fielders,'fielders').map(f=>String(object(f,'fielder').id)));
+      for(const item of log){
+        const entry=object(item,'自动夹杀记录项');
+        number(entry.time,'自动夹杀记录时刻',0);
+        if(entry.kind!=='throw')throw new RangeError('自动夹杀记录类型非法');
+        if(!fielderIds.has(String(entry.throwerId))||!fielderIds.has(String(entry.receiverId)))throw new RangeError('自动夹杀记录守备不存在');
+        if(!['first','second','third'].includes(String(entry.endpoint)))throw new RangeError('自动夹杀记录端点非法');
+        string(entry.reason,'自动夹杀记录原因');
+      }
+    }
+    if(rules.rundownRoles!==undefined){
+      for(const [id,value] of Object.entries(object(rules.rundownRoles,'夹杀端点职责'))){
+        if(!array(record.fielders,'fielders').some(f=>object(f,'fielder').id===id))throw new RangeError('夹杀端点职责守备不存在');
+        const r=object(value,'夹杀端点职责项');
+        if(!['first','second','third'].includes(String(r.base)))throw new RangeError('夹杀端点职责垒包非法');
+        if(r.slot!=='ready'&&r.slot!=='reserve')throw new RangeError('夹杀端点职责位置非法');
+        integer(r.order,'夹杀端点职责顺序',0);
+      }
+    }
+    if(rules.rundownTurn!==undefined){
+      for(const [id,value] of Object.entries(object(rules.rundownTurn,'夹杀转身记录'))){
+        if(!array(record.fielders,'fielders').some(f=>object(f,'fielder').id===id)&&!array(record.runners,'runners').some(r=>object(r,'runner').id===id))throw new RangeError('夹杀转身跑者不存在');
+        const r=object(value,'夹杀转身项');
+        if(r.direction!==1&&r.direction!==-1)throw new RangeError('夹杀转身方向非法');
+        number(r.at,'夹杀转身时刻',0);
+        if(r.waitUntil!==undefined)number(r.waitUntil,'夹杀转身等待结束',0);
+      }
+    }
+    if(rules.rundownTrace!==undefined){
+      for(const [id,value] of Object.entries(object(rules.rundownTrace,'夹杀体力追踪'))){
+        if(!array(record.runners,'runners').some(r=>object(r,'runner').id===id))throw new RangeError('夹杀体力追踪跑者不存在');
+        const r=object(value,'夹杀体力追踪项');point(r,'夹杀体力追踪点');number(r.time,'夹杀体力追踪时刻',0);
+      }
+    }
     if(rules.pendingOut!==null){const out=object(rules.pendingOut,'pendingOut');string(out.runnerId,'out.runnerId');string(out.fielderId,'out.fielderId');if(!['force','tag'].includes(String(out.reason)))throw new RangeError('自动出局原因非法');}
   }
   validateField(record.field);
@@ -87,6 +129,22 @@ export function validateState(state: AdvanceState): AdvanceState {
   if (record.throw !== null) validateThrow(record.throw, fielderIds);
   if (record.pitch !== null) validatePitch(record.pitch, fielderIds);
   if (record.recovery !== null) validateRecovery(record.recovery, fielderIds);
+  if (record.recovery !== null && record.ball !== null) {
+    const recovery = record.recovery as Record<string, unknown>;
+    if (recovery.contactAt !== undefined) {
+      const ball = record.ball as Record<string, unknown>;
+      const control = ball.control as Record<string, unknown> | undefined;
+      if (!control) throw new RangeError('恢复已接触但球缺少 control');
+      if (Math.abs(Number(control.atTime) - Number(recovery.contactAt)) > 1e-6) throw new RangeError('恢复接触时刻与球控球时刻不一致');
+      if (recovery.contactPosition !== undefined) {
+        const position = control.position as Record<string, unknown>;
+        const contact = recovery.contactPosition as Record<string, unknown>;
+        if (Math.abs(Number(position.x) - Number(contact.x)) > 1e-6 || Math.abs(Number(position.y) - Number(contact.y)) > 1e-6) {
+          throw new RangeError('恢复接触点与球控球位置不一致');
+        }
+      }
+    }
+  }
   if (record.pendingCatch !== null) validatePendingCatch(record.pendingCatch, fielderIds);
   if (record.lastCatch !== null) validateLastCatch(record.lastCatch, fielderIds);
 
@@ -103,6 +161,7 @@ export function validateState(state: AdvanceState): AdvanceState {
   }
 
   validateThrowConfig(record.throwConfig);
+  if(record.rundownConfig!==undefined)validateRundownConfig(record.rundownConfig);
   validatePitchConfig(record.pitchConfig);
   validateCatchConfig(record.catchConfig);
   const bandwidth = number(record.curveBandwidth, 'curveBandwidth', 0);
@@ -186,6 +245,8 @@ function validateRunners(value: unknown): RunnerBody[] {
     const path = pathValue(runner.path, `runners[${index}].path`);
     const speed = number(runner.speed, 'runner.speed', 0);
     inRange(speed, 0.5, 12, 'runner.speed');
+    if(runner.stamina!==undefined)inRange(number(runner.stamina,'runner.stamina',0),0,1,'runner.stamina');
+    if(runner.baseSpeed!==undefined)inRange(number(runner.baseSpeed,'runner.baseSpeed',0.5),0.5,12,'runner.baseSpeed');
     if(runner.runProfile!==undefined)validateRunProfile(runner.runProfile as RunProfile,speed);
     for (const key of ['traveledSegments', 'rollback', 'returnChain']) {
       if (!(key in runner)) throw new RangeError('跑者缺少 ' + key + ' 字段');
@@ -293,24 +354,116 @@ function validateBall(value: unknown): void {
       number(piece[key], 'piece.' + key);
     }
   });
+  if (ball.rollStartOffset !== undefined) number(ball.rollStartOffset, 'ball.rollStartOffset', 0);
   if (ball.flight !== null) {
-    const flight = object(ball.flight, 'ball.flight');
-    number(flight.duration, 'ball.flight.duration', 0);
-    const samples = array(flight.samples, 'ball.flight.samples', 1);
-    for (const [index, sample] of samples.entries()) {
-      const item = object(sample, `ball.flight.samples[${index}]`);
-      number(item.time, 'flight.sample.time', 0);
-      vec3(item.position, 'flight.sample.position');
-      vec3(item.velocity, 'flight.sample.velocity');
+    validateFlightShape(ball.flight, 'ball.flight');
+  }
+  if (ball.bounces !== undefined) {
+    const bounces = array(ball.bounces, 'ball.bounces');
+    if (bounces.length > 8) throw new RangeError('ball.bounces 超过 8 段');
+    for (const [index, item] of bounces.entries()) {
+      const bounce = object(item, `ball.bounces[${index}]`);
+      number(bounce.startOffset, `ball.bounces[${index}].startOffset`, 0);
+      validateFlightShape(bounce.flight, `ball.bounces[${index}].flight`);
     }
-    if (flight.landing !== null) {
-      const landing = object(flight.landing, 'ball.flight.landing');
-      number(landing.time, 'flight.landing.time', 0);
-      vec3(landing.position, 'flight.landing.position');
-      vec3(landing.velocity, 'flight.landing.velocity');
+  }
+  if (ball.control !== undefined) {
+    const control = object(ball.control, 'ball.control');
+    const atTime = number(control.atTime, 'ball.control.atTime', 0);
+    if (atTime < Number(ball.startTime) - 1e-9) throw new RangeError('ball.control.atTime 早于球开始时刻');
+    point(control.position, 'ball.control.position');
+    const kind = control.kind === undefined ? 'pickup' : String(control.kind);
+    if (!['pickup', 'boundary'].includes(kind)) throw new RangeError('ball.control.kind 非法');
+    const height = number(control.height, 'ball.control.height', 0);
+    if (kind === 'pickup') {
+      // 拾球控球高度仍按可接范围约束。
+      inRange(height, 0, 3, 'ball.control.height');
+    } else {
+      // 边界冻结高度不设任意上限：必须是合法轨迹在该时刻的真实高度。
+      const original = { ...(ball as unknown as BallBody), control: undefined } as unknown as BallBody;
+      const sample = ballStateAt(original, atTime);
+      if (Math.abs(sample.height - height) > 1e-6) throw new RangeError('边界控球高度与原轨迹不一致');
+      if (Math.abs(sample.position.x - Number((control.position as Record<string, unknown>).x)) > 1e-6 ||
+          Math.abs(sample.position.y - Number((control.position as Record<string, unknown>).y)) > 1e-6) {
+        throw new RangeError('边界控球位置与原轨迹不一致');
+      }
     }
   }
   if (ball.throwPlan !== null) validateThrowPlan(ball.throwPlan);
+  else validateBallContinuity(ball);
+}
+
+/** 弹跳轨迹必须时间单调、首尾衔接、滚动起点与末段落点一致；旧存档缺字段走兼容回退。 */
+function validateBallContinuity(ball: Record<string, unknown>): void {
+  const flight = ball.flight as Record<string, unknown> | null;
+  const flightDuration = flight ? Number(flight.duration) : 0;
+  const bounces = (ball.bounces ?? []) as Record<string, unknown>[];
+  let lastOffset = flightDuration;
+  let lastLanding: unknown = flight && flight.landing ? (flight.landing as Record<string, unknown>).position : null;
+  for (const [index, bounce] of bounces.entries()) {
+    const offset = Number(bounce.startOffset);
+    if (Math.abs(offset - lastOffset) > 1e-6) {
+      throw new RangeError(`ball.bounces[${index}].startOffset 与上一段结束不衔接`);
+    }
+    if (offset < -1e-9) throw new RangeError('ball.bounces.startOffset 不能为负');
+    const segmentFlight = bounce.flight as Record<string, unknown>;
+    const samples = segmentFlight.samples as Record<string, unknown>[];
+    validateMonotonicSamples(samples, `ball.bounces[${index}].flight`);
+    const duration = Number(segmentFlight.duration);
+    const landing = segmentFlight.landing as Record<string, unknown> | null;
+    if (!landing) throw new RangeError(`ball.bounces[${index}] 缺少落点`);
+    if (Math.abs(Number(landing.time) - duration) > 1e-6) throw new RangeError(`ball.bounces[${index}] 落点时间与时长不一致`);
+    lastOffset = offset + duration;
+    lastLanding = landing.position;
+  }
+  const rollStart = ball.rollStartOffset === undefined ? flightDuration : Number(ball.rollStartOffset);
+  if (rollStart < flightDuration - 1e-6) throw new RangeError('ball.rollStartOffset 早于首次触地');
+  if (bounces.length > 0 && Math.abs(rollStart - lastOffset) > 1e-6) {
+    throw new RangeError('ball.rollStartOffset 与末段弹跳结束不衔接');
+  }
+  if (flight && Math.abs(rollStart - flightDuration) > 1e-6 && bounces.length === 0) {
+    throw new RangeError('ball.rollStartOffset 与首段飞行结束不衔接');
+  }
+  const roll = ball.roll as Record<string, unknown>;
+  if (lastLanding) {
+    const start = roll.start as Record<string, unknown>;
+    const landing = lastLanding as Record<string, unknown>;
+    if (Math.abs(Number(start.x) - Number(landing.x)) > 1e-6 || Math.abs(Number(start.y) - Number(landing.y)) > 1e-6) {
+      throw new RangeError('ball.roll.start 与末段落点不衔接');
+    }
+  }
+}
+
+function validateMonotonicSamples(samples: Record<string, unknown>[], label: string): void {
+  if (samples.length > 20000) throw new RangeError(`${label}.samples 过长`);
+  let previous = -1;
+  for (const [index, sample] of samples.entries()) {
+    const time = Number(sample.time);
+    if (time < previous - 1e-9) throw new RangeError(`${label}.samples[${index}] 时间回退`);
+    previous = time;
+    const position = sample.position as Record<string, unknown>;
+    const z = Number(position.z);
+    if (z < -1e-6) throw new RangeError(`${label}.samples[${index}] 高度低于地面`);
+  }
+}
+
+function validateFlightShape(value: unknown, label: string): void {
+  const flight = object(value, label);
+  number(flight.duration, `${label}.duration`, 0);
+  const samples = array(flight.samples, `${label}.samples`, 1);
+  validateMonotonicSamples(samples as Record<string, unknown>[], label);
+  for (const [index, sample] of samples.entries()) {
+    const item = object(sample, `${label}.samples[${index}]`);
+    number(item.time, `${label}.sample.time`, 0);
+    vec3(item.position, `${label}.sample.position`);
+    vec3(item.velocity, `${label}.sample.velocity`);
+  }
+  if (flight.landing !== null) {
+    const landing = object(flight.landing, `${label}.landing`);
+    number(landing.time, `${label}.landing.time`, 0);
+    vec3(landing.position, `${label}.landing.position`);
+    vec3(landing.velocity, `${label}.landing.velocity`);
+  }
 }
 
 function validateThrow(value: unknown, fielderIds: Set<string>): void {
@@ -368,8 +521,16 @@ function validateRecovery(value: unknown, fielderIds: Set<string>): void {
   string(recovery.ballCommandId, 'recovery.ballCommandId');
   const handlerId = string(recovery.handlerId, 'recovery.handlerId');
   if (!fielderIds.has(handlerId)) throw new RangeError('恢复处理者不存在');
-  number(recovery.minDelay, 'recovery.minDelay', 0);
-  number(recovery.startedAt, 'recovery.startedAt', 0);
+  const minDelay = number(recovery.minDelay, 'recovery.minDelay', 0);
+  const startedAt = number(recovery.startedAt, 'recovery.startedAt', 0);
+  if (recovery.pickupTime !== undefined) inRange(number(recovery.pickupTime, 'recovery.pickupTime', 0), 0, 10, 'recovery.pickupTime');
+  if (recovery.contactAt !== undefined) {
+    const contactAt = number(recovery.contactAt, 'recovery.contactAt', 0);
+    if (contactAt < startedAt - 1e-9) throw new RangeError('recovery.contactAt 早于 startedAt');
+    if (recovery.pickupTime !== undefined && contactAt + Number(recovery.pickupTime) < 0) throw new RangeError('recovery 控制时间非法');
+    if (recovery.contactPosition !== undefined) point(recovery.contactPosition, 'recovery.contactPosition');
+  }
+  void minDelay;
 }
 
 function validatePendingCatch(value: unknown, fielderIds: Set<string>): void {

@@ -1,4 +1,4 @@
-// 暂停说明纯函数：按快照状态与同分支事件生成当前原因、要点与下一步。
+﻿// 暂停说明纯函数：按快照状态与同分支事件生成当前原因、要点与下一步。
 import { runnerProgressAt, type AdvanceState } from '../simulation/advance';
 import { ballStateAt } from '../simulation/ball';
 import { baseCoordinates, distance } from '../domain/geometry';
@@ -112,7 +112,7 @@ export function explainPause(
         `已过 ${elapsed.toFixed(2)} s / 最低 ${state.recovery.minDelay.toFixed(1)} s`,
         '恢复完成需要最低延迟结束且处理者实际到球旁',
       ]),
-      next: '点击继续/下一事件推进，处理者到球旁后取得球权。',
+      next: '点击继续推进，处理者到球旁后取得球权。',
     };
   }
   if (state.pauseReason === 'throwComplete') {
@@ -135,7 +135,7 @@ export function explainPause(
         `总耗时 ${(state.throw.plan.arriveTime - state.throw.plan.startTime).toFixed(2)} s`,
         `当前持球者 ${state.ballOwner ?? '无'}`,
       ]),
-      next: '点击继续/下一事件推进传球。',
+      next: '点击继续推进传球。',
     };
   }
   const lastOut=state.outRunners[state.outRunners.length-1];
@@ -169,7 +169,7 @@ export function explainPause(
     return {
       title: '暂无后续行动',
       points: merge(['可安排战术、结束情景或回退到暂停点']),
-      next: '结合当前局面决定下一步。',
+      next: '结合当前局面选择继续或调整。',
     };
   }
   if (state.pauseReason === 'manual') {
@@ -200,6 +200,6 @@ export function explainPause(
         ? [`持球者 ${state.ballOwner}`, `时刻 ${state.time.toFixed(2)} s`]
         : [`暂停时刻 ${state.time.toFixed(2)} s`],
     ),
-    next: '可安排下一步或继续播放。',
+    next: '可安排战术或继续播放。',
   };
 }

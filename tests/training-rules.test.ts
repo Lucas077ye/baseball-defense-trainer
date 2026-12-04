@@ -34,10 +34,14 @@ function pick(reaction:'hold'|'return'|'advance'='hold',base:'first'|'second'='f
 test('牵制：先真实传球暂停，再追击触杀，P/SS两端补位，读档重演可用',()=>{
  let s=pick();const start=s; s=nextSessionEvent(s).session;
  assert.equal(s.state.pauseReason,'throwComplete');assert.equal(s.state.ballOwner,'1B');assert.equal(s.situation.outs,0);
+ // 接稳后、触杀前：两端已经有人真实准备（不是出局清理后的停住位置）。
+ const endP=s.state.fielders.find(f=>f.id==='P')!,endSS=s.state.fielders.find(f=>f.id==='SS')!;
+ assert.match(endP.reason!,/夹杀接替|夹杀后方保护/);assert.match(endSS.reason!,/夹杀接替|夹杀后方保护/);
+ assert.ok(distance(endP.target,baseCoordinates(s.state.field).first)<=8);
+ assert.ok(distance(endSS.target,baseCoordinates(s.state.field).second)<=8);
  const time=s.state.time;s=nextSessionEvent(s).session;
  assert.equal(s.state.pauseReason,'autoOut');assert.equal(s.situation.outs,1);assert.equal(s.state.outRunners[0].reason,'tag');assert.ok(s.state.time>time);
  assert.ok(distance(fielderPositionAt(s.state.fielders.find(f=>f.id==='1B')!,s.state.time),s.state.outRunners[0].position)<=.350001);
- assert.equal(s.state.fielders.find(f=>f.id==='P')!.reason,'夹杀后方保护');assert.equal(s.state.fielders.find(f=>f.id==='SS')!.reason,'夹杀后方保护');
  assert.equal(start.state.runners.length,1);assert.equal(roundtrip(s).situation.outs,1);
  const replay=replaySession(roundtrip(s)).session;assert.equal(replay.setup?.mode,'pickoff');assert.equal(startReplayBranch(replay,replay.setup!).session.state.throw?.receiverId,'1B');
 });
@@ -63,7 +67,7 @@ test('夹杀：持球者暂停位置不瞬移，传给另一端后球权与共�
 function fly(outs=0){let s=pauseSession(startScenario(makeSetup({automaticOuts:true,outs,runners:[{originBase:'first',leadOff:2,route:'direct',targetBase:'second',flyPlan:'observe'}]}),{id:'fly-rules'}));for(let i=0;i<30&&!s.state.pendingCatch;i++)s=nextSessionEvent(s).session;assert.ok(s.state.pendingCatch);const c=s.state.pendingCatch!;return applyScenarioCommand(s,{kind:'catch',opportunityId:c.id,fielderId:c.candidates[0],result:'catch'});}
 
 test('夹杀入门案例：牵制接稳后可追击、传二垒并安排返垒，存档保持局面',()=>{
- let s=nextSessionEvent(pauseSession(startScenario(caseSetup('rundown'),{id:'case-rundown-flow'}))).session;
+ let s=nextSessionEvent(pauseSession(startScenario({...caseSetup('rundown'),autoRundown:false},{id:'case-rundown-flow'}))).session;
  assert.equal(s.state.ballOwner,'1B');assert.equal(s.state.pauseReason,'throwComplete');assert.equal(s.situation.outs,0);
  const bases=baseCoordinates(s.state.field),at=runnerPositionAt(s.state.runners[0],s.state.time);
  assert.ok(distance(at,bases.first)>1&&distance(at,bases.second)>1);
@@ -85,44 +89,57 @@ test('夹杀阵形：二垒端提前准备，传球中补位且不覆盖接球�
  const prior=planRundown(initial,Math.max(0,release-.01));
  assert.deepEqual(prior.fielders.find(f=>f.id==='P'),initial.fielders.find(f=>f.id==='P'));
  assert.deepEqual(prior.fielders.find(f=>f.id==='1B'),initial.fielders.find(f=>f.id==='1B'));
- assert.deepEqual(prior.fielders.find(f=>f.id==='2B')!.target,bases.second);
+ assert.ok(distance(prior.fielders.find(f=>f.id==='2B')!.target,bases.second)<=2.3,'2B 在二垒端准备点，不在垒包中心');
  const after=planRundown(initial,release+.01),p=after.fielders.find(f=>f.id==='P')!;
- assert.equal(p.reason,'夹杀后方保护');
+ assert.match(p.reason!,/夹杀接替|夹杀后方保护/);
  assert.deepEqual(fielderPositionAt(p,release+.01),fielderPositionAt(initial.fielders.find(f=>f.id==='P')!,release+.01));
  assert.ok(distance(fielderPositionAt(p,release+.11),fielderPositionAt(p,release+.01))<=p.speed*.1+1e-7);
  const manual={...initial,fielders:initial.fielders.map(f=>f.id==='SS'?{...f,targetKind:'manual' as const}:f)};
  assert.deepEqual(planRundown(manual,release+.01).fielders.find(f=>f.id==='SS'),manual.fielders.find(f=>f.id==='SS'));
 });
 
-test('夹杀连续交球：2B追击返垒跑者，1B退出接替二垒，P接球后跑者再次转向',()=>{
- let s=nextSessionEvent(pauseSession(startScenario(caseSetup('rundown'),{id:'rundown-rotation'}))).session;
+test('夹杀连续交球：1B传后回一垒端，2B传后回二垒端；实际移动不瞬移且分段一致',()=>{
+ let s=nextSessionEvent(pauseSession(startScenario({...caseSetup('rundown'),autoRundown:false},{id:'rundown-rotation'}))).session;
  s=pauseSession(advanceSession(resumeSession(s),s.state.time+1));
  const bases=baseCoordinates(s.state.field);
+ const firstRelease=fielderPositionAt(s.state.fielders.find(f=>f.id==='1B')!,s.state.time);
  s=applyScenarioCommand(s,{kind:'throw',receiverId:'2B',receivePoint:bases.second});
- assert.equal(s.state.rules!.rundownRotations!['1B'].base,'second');
+ // 1B 的原负责端是一垒端，不是接应点最近的二垒端。
+ assert.equal(s.state.rules!.rundownRotations!['1B'].base,'first');
+ assert.ok(distance(fielderPositionAt(s.state.fielders.find(f=>f.id==='1B')!,s.state.time),firstRelease)<1e-9,'出手前不得先跑位');
  assert.deepEqual(roundtrip(s).state.rules,s.state.rules);
  s=nextSessionEvent(s).session;assert.equal(s.state.ballOwner,'2B');
  const at=s.state.time,initial=s;
  s=pauseSession(advanceSession(resumeSession(s),at+.51));
  assert.equal(s.situation.outs,0);assert.equal(s.state.runners[0].returning,true);
  assert.equal(s.state.fielders.find(f=>f.id==='2B')!.reason,'持球追击');
- assert.match(s.state.fielders.find(f=>f.id==='1B')!.reason!,/夹杀退出通道|夹杀轮转接替/);
- assert.deepEqual(s.state.fielders.find(f=>f.id==='P')!.target,bases.first);
+ const firstReturner=s.state.fielders.find(f=>f.id==='1B')!;
+ assert.match(firstReturner.reason!,/夹杀退出通道|夹杀轮转接替/);
+ const firstMoved=distance(fielderPositionAt(firstReturner,at),firstRelease);
+ assert.ok(firstMoved>1e-6,'1B 在传球飞行期间真实移动，不瞬移');
+ assert.ok(distance(firstReturner.target,bases.first)<distance(firstReturner.target,bases.second),'1B 的目标在原端一侧，不是去二垒');
+ assert.ok(distance(s.state.fielders.find(f=>f.id==='P')!.target,bases.first)<=2.3);
  let parts=initial;for(const delta of [.1,.2,.3,.4,.51])parts=pauseSession(advanceSession(resumeSession(roundtrip(parts)),at+delta));
  assert.deepEqual(parts.state.rules,s.state.rules);
  assert.deepEqual(runnerPositionAt(parts.state.runners[0],parts.state.time),runnerPositionAt(s.state.runners[0],s.state.time));
  for(const f of s.state.fielders)assert.deepEqual(fielderPositionAt(f,s.state.time),fielderPositionAt(parts.state.fielders.find(x=>x.id===f.id)!,parts.state.time));
+ const secondRelease=fielderPositionAt(s.state.fielders.find(f=>f.id==='2B')!,s.state.time);
  s=applyScenarioCommand(s,{kind:'throw',receiverId:'P',receivePoint:bases.first});
+ assert.equal(s.state.rules!.rundownRotations!['2B'].base,'second','2B 传后回二垒端');
+ assert.ok(distance(fielderPositionAt(s.state.fielders.find(f=>f.id==='2B')!,s.state.time),secondRelease)<1e-9);
  s=nextSessionEvent(s).session;assert.equal(s.state.ballOwner,'P');assert.equal(s.situation.outs,0);
- s=pauseSession(advanceSession(resumeSession(s),s.state.time+.51));
- assert.equal(s.state.runners[0].returning,false);assert.equal(s.state.rules!.rundownRotations!['2B'].base,'first');
- assert.equal(s.state.fielders.find(f=>f.id==='P')!.reason,'持球追击');
+ const secondAtComplete=s.state.time,secondReturnerAtComplete=s.state.fielders.find(f=>f.id==='2B')!;
+ assert.ok(distance(fielderPositionAt(secondReturnerAtComplete,secondAtComplete),secondRelease)>1e-6,'2B 在传球飞行期间真实移动，不瞬移');
+ s=pauseSession(advanceSession(resumeSession(s),secondAtComplete+.51));
+ assert.equal(s.state.runners[0].returning,false);assert.equal(s.state.fielders.find(f=>f.id==='P')!.reason,'持球追击');
+ const secondReturner=s.state.fielders.find(f=>f.id==='2B')!;
+ assert.ok(distance(secondReturner.target,bases.second)<distance(secondReturner.target,bases.first),'2B 的目标在原端一侧，不是去一垒');
  assert.deepEqual(roundtrip(s).state.rules,s.state.rules);
  const replayed=replaySession(s);assert.ok(replayed);
 });
 
 test('夹杀自动反应尊重手动跑垒，坏轮转存档拒绝',()=>{
- let s=nextSessionEvent(pauseSession(startScenario(caseSetup('rundown'),{id:'rundown-manual'}))).session;
+ let s=nextSessionEvent(pauseSession(startScenario({...caseSetup('rundown'),autoRundown:false},{id:'rundown-manual'}))).session;
  s=applyScenarioCommand(s,{kind:'hold',runnerId:'runner1'});
  s=applyScenarioCommand(s,{kind:'throw',receiverId:'2B',receivePoint:baseCoordinates(s.state.field).second});
  s=nextSessionEvent(s).session;

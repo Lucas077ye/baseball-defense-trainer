@@ -183,14 +183,14 @@ test('恢复：自由球接球→传球，准备中与飞行中各保存一次�
   }
 });
 
-test('恢复：外野漏接 → 1 s 后保存（recovery 未完成）→ recoveryComplete', () => {
+test('恢复：外野漏接 → 0.1 s 后保存（recovery 未完成）→ recoveryComplete', () => {
   const opportunity = advanceTo(freeBallState(), 1);
   const dropped = decideCatch(opportunity.state, {
     opportunityId: opportunity.state.pendingCatch!.id,
     fielderId: 'CF',
     result: 'drop',
   });
-  const before = advanceTo(resumeSimulation(dropped), dropped.time + 1).state;
+  const before = advanceTo(resumeSimulation(dropped), dropped.time + 0.1).state;
   assert.ok(before.recovery !== null, '保存时恢复存在且未完成');
   const frozen = { ...before, paused: true };
   const during = advanceTo(frozen, frozen.time + 10);

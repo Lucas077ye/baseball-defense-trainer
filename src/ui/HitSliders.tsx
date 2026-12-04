@@ -5,7 +5,7 @@ import ParameterSlider from './ParameterSlider';
 export const HIT_RANGES = {
   speed: { min: 1, max: 180, step: 1, decimals: 0 },
   horizontalAngle: { min: -45, max: 45, step: 1, decimals: 0 },
-  launchAngle: { min: 0, max: 85, step: 1, decimals: 0 },
+  launchAngle: { min: -30, max: 85, step: 1, decimals: 0 },
   contactHeight: { min: 0.1, max: 2, step: 0.1, decimals: 1 },
 } as const;
 

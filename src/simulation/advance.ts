@@ -23,7 +23,7 @@ import {
   type FieldGeometry,
   type Vec2,
 } from '../domain/geometry';
-import { DEFAULT_SIM_CONFIG, type CatchConfig, type ThrowConfig } from '../domain/config';
+import { DEFAULT_SIM_CONFIG, validateRundownConfig, type CatchConfig, type ThrowConfig } from '../domain/config';
 import { epochAt, gridTime } from './grid';
 import type { ThrowPlan } from './throw';
 import { basesOnPath } from './pathBases';
@@ -53,6 +53,10 @@ export interface TraveledSegment {
 
 export interface RunnerBody {
   readonly runProfile?: RunProfile;
+  /** 夹杀折返训练的紧凑体力状态（0–1）；旧档缺省按 1 处理。 */
+  readonly stamina?: number;
+  /** 本轮夹杀开始前的原始最高速度；反复转向只按它重算，不永久缩水。 */
+  readonly baseSpeed?: number;
   readonly id: string;
   readonly commandId: string;
   readonly path: ArcPath;
@@ -148,6 +152,8 @@ export interface AdvanceState {
   readonly planUpdates: number;
   /** 传球准备参数（独立拷贝，创建后不随外部配置变化）。 */
   readonly throwConfig: ThrowConfig;
+  /** 夹杀折返训练参数（独立拷贝）；旧档缺省时由 rundownConfigOf 回退。 */
+  readonly rundownConfig?: import('../domain/config').RundownConfig;
   /** 两垒曲线切向幅度（米），来自准备配置（默认 0.3L）。 */
   readonly curveBandwidth: number;
   /**
@@ -203,9 +209,15 @@ export interface ThrowState {
 export interface RecoveryState {
   readonly ballCommandId: string;
   readonly handlerId: string;
+  /** 旧存档语义：从 startedAt 起的最短等待；新流程不使用。 */
   readonly minDelay: number;
   /** 恢复开始（显式继续）的模拟时刻。 */
   readonly startedAt: number;
+  /** 新流程：实际拦截/接触后的拾球控球耗时；缺省表示旧存档恢复流程。 */
+  readonly pickupTime?: number;
+  /** 已发生的实际接触时刻（绝对模拟时间）；接触后球停在 contactPosition。 */
+  readonly contactAt?: number;
+  readonly contactPosition?: Vec2;
 }
 
 export type AdvanceEventKind =
@@ -214,6 +226,7 @@ export type AdvanceEventKind =
   | 'ballStopped'
   | 'boundary'
   | 'catchOpportunity'
+  | 'recoveryContact'
   | 'recoveryComplete'
   | 'pitchCaught'
   | 'throwComplete'
@@ -273,6 +286,7 @@ export const EVENT_PRIORITY: Record<AdvanceEventKind, number> = {
   autoOut: -1,
   boundary: 0,
   catchOpportunity: 1,
+  recoveryContact: 2,
   recoveryComplete: 2,
   pitchCaught: 3,
   throwComplete: 4,
@@ -342,6 +356,8 @@ export function createRunnerBody(input: {
   readonly recordLeadOff?: boolean;
   readonly returnChain?: readonly TraveledSegment[] | null;
   readonly rollback?: readonly TraveledSegment[];
+  readonly stamina?: number;
+  readonly baseSpeed?: number;
 }): RunnerBody {
   const id = requireId(input.id);
   const length = requirePathLength(input.path);
@@ -385,8 +401,12 @@ export function createRunnerBody(input: {
       : requirePositive(input.speed, '跑者速度');
 
   if(input.runProfile)validateRunProfile(input.runProfile,speed);
+  const stamina = input.stamina === undefined ? undefined : requireInRange(input.stamina, 0, 1, '跑者体力');
+  const baseSpeed = input.baseSpeed === undefined ? undefined : requireInRange(input.baseSpeed, 0.5, 12, '跑者基础速度');
   return {
     ...(input.runProfile?{runProfile:{...input.runProfile}}:{}),
+    ...(stamina !== undefined ? {stamina} : {}),
+    ...(baseSpeed !== undefined ? {baseSpeed} : {}),
     id,
     commandId: input.commandId === undefined ? `${id}#0` : requireCommandId(input.commandId),
     path: input.path,
@@ -496,6 +516,7 @@ export function createAdvanceState(
     readonly pitch?: PitchState | null;
     readonly pitchReady?: boolean;
     readonly pitchConfig?: Partial<PitchConfig>;
+    readonly rundownConfig?: import('../domain/config').RundownConfig;
   } = {},
 ): AdvanceState {
   const ball = input.ball ?? null;
@@ -620,6 +641,7 @@ export function createAdvanceState(
     outRunners: input.outRunners ? [...input.outRunners] : [],
     fielders,
     throwConfig,
+    ...(input.rundownConfig ? {rundownConfig: validateRundownConfig(input.rundownConfig)} : {}),
     curveBandwidth,
     pitch: input.pitch ?? null,
     pitchConfig,

@@ -11,6 +11,7 @@ import {nextRunProfile} from '../simulation/advance';
 //   · 指标按跑者真实已走距离/事件时间计算，缺数据返回 null 与原因。
 
 import {findRuleOut,settleRules,planRundown} from '../simulation/rules';
+import {applyRundownTurn, applyRundownWait, clearRundown, rundownEnds, rundownThrowOption, startRundown, type RundownThrowOption} from '../simulation/rundown';
 import {baseCoordinates,distance} from '../domain/geometry';
 import {nextCommandId,commit,recordTraveledSegment, resumeSimulation, runnerPositionAt, runnerProgressAt, type AdvanceEvent, type AdvanceState } from '../simulation/advance';
 import { advanceTo } from '../simulation/drive';
@@ -266,7 +267,8 @@ export function advanceSession(session: ScenarioSession, until: number): Scenari
     const out=state.rules?.pendingOut??(result.pause?findRuleOut(state,state.time):null);
     if(out){resolved=replaceRuleState(resolved,{...state,paused:true,pauseReason:'autoOut',rules:{...state.rules!,pendingOut:null}});resolved={...resolved,status:'paused'};resolved=recordRunnerOut(resolved,out.runnerId,out.reason);return recordPause(resolved,resolved.state,resolved.status,resolved.state.pauseReason);}
   }
-  return result.pause ? recordPause(resolved, resolved.state, resolved.status, result.pause.reason) : resolved;
+  const pauseReason = result.pause ? (result.pause.reason === 'recoveryContact' ? 'manual' : result.pause.reason) : null;
+  return result.pause ? recordPause(resolved, resolved.state, resolved.status, pauseReason) : resolved;
 }
 
 export type ScenarioCommand =
@@ -278,6 +280,7 @@ export type ScenarioCommand =
   | { readonly kind: 'return'; readonly runnerId: string; readonly base: 'home' | 'first' | 'second' | 'third' }
   | { readonly kind: 'fielderAuto'; readonly fielderId: string }
   | { readonly kind: 'fielderTarget'; readonly fielderId: string; readonly target: Vec2 }
+  | { readonly kind: 'rundownAuto'; readonly enabled: boolean }
   | { readonly kind: 'throw'; readonly receiverId: string; readonly receivePoint: Vec2; readonly throwerMoveTarget?: Vec2 }
   | { readonly kind: 'catch'; readonly opportunityId: string; readonly fielderId: string; readonly result: 'catch' | 'drop' };
 
@@ -329,6 +332,17 @@ export function applyScenarioCommand(
     case 'fielderTarget':
       next = setFielderTargetAtPause(state, command.fielderId, command.target);
       break;
+    case 'rundownAuto':
+      if (!state.rules?.enabled) throw new RangeError('规则辅助未启用，不能恢复自动夹杀');
+      next = {
+        ...state,
+        rules: {
+          ...state.rules,
+          autoRundown: command.enabled,
+          ...(command.enabled ? {rundownManual: false} : {rundownManual: true}),
+        },
+      };
+      break;
     case 'throw':
       next = scheduleThrowAtPause(state, {
         receiverId: command.receiverId,
@@ -342,19 +356,32 @@ export function applyScenarioCommand(
         fielderId: command.fielderId,
         result: command.result,
         recoveryMinDelay: session.config.sim.recovery.minDelay,
+        recoveryPickupTime: session.config.sim.recovery.pickupTime,
       });
       break;
     default:
       throw new RangeError('未知战术命令');
   }
+  // 夹杀中手动反向/继续使用与自动跑者相同的转身体力入口；同方向重复操作不扣。
+  if('runnerId' in command&&state.rules?.chaseRunnerId===command.runnerId&&(command.kind==='return'||command.kind==='retarget')){
+    const ends=rundownEnds(state,command.runnerId);
+    const direction:1|-1=command.base===ends.back?-1:1;
+    next=applyRundownTurn(next,command.runnerId,direction,state.time);
+  }
+  // hold/continue/改目标不能取消尚未完成的转身等待。
+  if('runnerId' in command&&state.rules?.chaseRunnerId===command.runnerId){
+    next=applyRundownWait(next,command.runnerId,state.time);
+  }
   if(state.autoRun&&'runnerId' in command&&command.kind!=='runnerAuto')next={...next,autoRun:{...next.autoRun!,manualIds:[...new Set([...state.autoRun.manualIds,command.runnerId])],reasons:{...next.autoRun!.reasons,[command.runnerId]:'用户手动安排'}}};
-  // Change speed only after the command has rebased position/history at the pause time.
-  if(session.mode==='pickoff' && (command.kind==='return'||command.kind==='retarget')){
+  // 非夹杀牵制保留扑垒速度；夹杀期间速度只由体力基准统一决定，不能被再次覆盖。
+  if(session.mode==='pickoff' && (command.kind==='return'||command.kind==='retarget') && !state.rules?.rundownStarted){
     const speed=command.kind==='return' ? session.setup?.pickoffDiveSpeed??session.config.sim.movement.runnerSpeed : session.config.sim.movement.runnerSpeed;
     next={...next,runners:next.runners.map(r=>r.id===command.runnerId?{...r,speed}:r)};
   }
   if (next.time !== state.time) throw new RangeError('战术命令不能改变模拟时刻');
-  if(command.kind==='fielderTarget'&&command.fielderId===state.ballOwner&&next.rules)next={...next,rules:{...next.rules,chaseRunnerId:null}};
+  // 用户主动传球/改持球者目标即接管本次夹杀防守；跑者指令不连带关闭守备自动。
+  if(state.rules?.chaseRunnerId&&command.kind==='throw'&&next.rules)next={...next,rules:{...next.rules,rundownManual:true}};
+  if(command.kind==='fielderTarget'&&command.fielderId===state.ballOwner&&next.rules)next={...next,rules:{...next.rules,chaseRunnerId:null,rundownManual:true}};
   if(command.kind==='fielderTarget'||command.kind==='fielderAuto')next=next.rules?.chaseRunnerId?planRundown(next,next.time):planFielders(next);
   const action = buildAction(session, command, state, next);
   const updated:ScenarioSession = {
@@ -412,6 +439,8 @@ function buildAction(
       return {...base,kind:command.kind,payload:{fielderId:command.fielderId}};
     case 'fielderTarget':
       return { ...base, kind: command.kind, payload: { fielderId: command.fielderId, target: command.target } };
+    case 'rundownAuto':
+      return { ...base, kind: command.kind, payload: { enabled: command.enabled } };
     default:
       return { ...base, kind: command.kind, payload: { runnerId: 'runnerId' in command ? command.runnerId : null } };
   }
@@ -488,13 +517,15 @@ export function recordRunnerOut(
     kind: 'runnerOut',
     payload: { runnerId, reason, time: session.state.time, position: record.position, distance: record.distance },
   };
-  const state: AdvanceState = {
+  let state: AdvanceState = {
     ...session.state,
     runners: session.state.runners.filter((item) => item.id !== runnerId),
     outRunners: [...(session.state.outRunners ?? []), record],
     paused: true,
     pauseReason: ended ? 'manual' : session.state.pauseReason,
   };
+  // 被夹跑者出局后，立即清理当次两端轮转与旧追击目标，不把上一段路线留到下一打席。
+  if (state.rules?.chaseRunnerId === runnerId) state = clearRundown(state, runnerId);
   const status: ScenarioStatus = ended ? 'ended' : 'paused';
   const endReason: EndReason | null = ended ? 'thirdOut' : null;
   return {
@@ -1145,9 +1176,30 @@ function applyCaughtBallRules(session:ScenarioSession):ScenarioSession {
 export function beginChase(session:ScenarioSession,runnerId:string):ScenarioSession {
  if(session.status!=='paused'||!session.state.ballOwner||session.state.throw||!session.state.rules?.enabled)throw new RangeError('请先暂停持球并开启自动判定');
  if(!session.state.runners.some(r=>r.id===runnerId))throw new RangeError('跑者不存在');
- const state=planRundown({...session.state,rules:{...session.state.rules,chaseRunnerId:runnerId}},session.state.time);
+ // 同一轮夹杀再次继续追击不重置体力；新跑者/新一轮才初始化端点职责。
+ const started=startRundown(session.state,runnerId);
+ const state=planRundown({...started,rules:{...started.rules!,rundownManual:true}},session.state.time);
  const action:ActionRecord={id:session.currentBranch+'#a'+(session.actions.length+1),kind:'chase',time:state.time,payload:{runnerId,fielderId:state.ballOwner}};
  const next=replaceRuleState(session,state);return {...next,actions:[...next.actions,action],branches:{...next.branches,[next.currentBranch]:{...next.branches[next.currentBranch],actions:[...next.branches[next.currentBranch].actions,action]}}};
+}
+
+/**
+ * 夹杀中随时传向某一端：目标队员按当前实际准备位置选择，接应点固定在本端准备点。
+ * 只允许暂停时下达；运行中的 UI 先原子暂停再调用本函数。返回新会话与目标信息。
+ */
+export function throwToRundownEnd(
+ session:ScenarioSession,
+ kind:'next'|'back',
+): {session:ScenarioSession;option:RundownThrowOption} {
+ if(session.status!=='paused'||!session.state.paused)throw new RangeError('夹杀传球只能在暂停时下达');
+ const option=rundownThrowOption(session.state,kind);
+ if(!option)throw new RangeError('当前没有可用的夹杀接球队员');
+ const state=session.state;
+ if(state.throw)throw new RangeError('球正在飞行中，不能再次传球');
+ if(state.pendingCatch)throw new RangeError('有未完成的接球决策');
+ if(!state.ballOwner)throw new RangeError('当前无人持球');
+ const next=applyScenarioCommand(session,{kind:'throw',receiverId:option.receiverId,receivePoint:option.receivePoint});
+ return {session:next,option};
 }
 export function appealRetouch(session:ScenarioSession,runnerId:string):ScenarioSession {
  const state=settleRules(session.state),base=state.rules?.retouch[runnerId],fielder=state.fielders.find(f=>f.id===state.ballOwner);
@@ -1157,7 +1209,7 @@ export function appealRetouch(session:ScenarioSession,runnerId:string):ScenarioS
 
 export function stopChase(session:ScenarioSession):ScenarioSession {
  if(session.status!=='paused'||session.state.throw||!session.state.rules)throw new RangeError('请在持球暂停时停止追击');
- const state={...session.state,rules:{...session.state.rules,chaseRunnerId:null},fielders:session.state.fielders.map(f=>f.id===session.state.ballOwner?{...f,startPosition:fielderPositionAt(f,session.state.time),startTime:session.state.time,target:fielderPositionAt(f,session.state.time),movementRevision:f.movementRevision+1}:f)};
+ const state=clearRundown(session.state);
  const action:ActionRecord={id:session.currentBranch+'#a'+(session.actions.length+1),time:state.time,kind:'stopChase',payload:{}};
  const next=replaceRuleState(session,state);return {...next,actions:[...next.actions,action],branches:{...next.branches,[next.currentBranch]:{...next.branches[next.currentBranch],actions:[...next.branches[next.currentBranch].actions,action]}}};
 }

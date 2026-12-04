@@ -8,10 +8,12 @@ import { makeSetup, startScenario } from '../src/state/setup';
 import {
   advanceSession,
   applyScenarioCommand,
+  nextSessionEvent,
   pauseSession,
   resumeSession,
   type ScenarioSession,
 } from '../src/state/scenario';
+import { createRelayDraft, matchRelayCompletion, resolveRelaySecond, retargetRelayDraft } from '../src/ui/throwRelay';
 import { decodeSessionJson, encodeSession, encodeSessionJson } from '../src/state/sessionCodec';
 
 const FIELD = makeSetup().config.field;
@@ -175,4 +177,79 @@ test('高飞中路：2B在球落地前向中转线中点实际移动，SS守二�
   assert.ok(distance(relay.target,bases.second)>18,'深远飞球中转不再限制在18m');
   assert.ok(distance(fielderPositionAt(relay,.5),before)>1,'球仍在空中时已经移动');
   assert.ok(next.state.ball!.flight!.duration>.5);
+});
+
+// 接应第二段：锁定最终目标，不重复给接应；首段完成后默认续传、手动改目标、完成后新传球。
+function lfHolding(id: string): ScenarioSession {
+  const paused = pauseSession(startScenario(makeSetup({ mode: 'hit' }), { id }));
+  return {
+    ...paused,
+    state: { ...paused.state, ballOwner: 'LF', pendingCatch: null, paused: true, pauseReason: 'catchComplete' },
+  };
+}
+
+function relayFixture(id: string) {
+  const session = lfHolding(id);
+  const first = applyScenarioCommand(session, { kind: 'throw', receiverId: 'SS', receivePoint: bases.second });
+  const actionId = first.actions[first.actions.length - 1]!.id;
+  const draft = createRelayDraft({
+    session: first,
+    relayFielderId: 'SS',
+    targetFielderId: 'P',
+    targetBase: 'first',
+    relayPoint: bases.second,
+    finalPoint: bases.first,
+    firstThrowCommandId: actionId,
+    firstIssuedTime: first.state.time,
+  });
+  return { first, draft };
+}
+
+function completeFirstLeg(session: ScenarioSession, receiver = 'SS'): ScenarioSession {
+  const result = nextSessionEvent(session);
+  assert.equal(result.result, 'event');
+  assert.equal(result.session.state.pauseReason, 'throwComplete');
+  assert.equal(result.session.state.ballOwner, receiver);
+  return result.session;
+}
+
+test('接应第二段：默认锁定首段最终目标（P/一垒），不丢自定义点也不重复接应', () => {
+  const { first, draft } = relayFixture('relay-second-default');
+  const completed = completeFirstLeg(first);
+  assert.equal(matchRelayCompletion(draft, completed), 'awaitingSecond');
+  const target = resolveRelaySecond(draft, completed);
+  assert.equal(target.receiverId, 'P');
+  assert.deepEqual(target.receivePoint, bases.first);
+  assert.equal(target.targetBase, 'first');
+
+  // 自定义最终点（非垒包）也不能被 bases[selectedBase] 覆盖。
+  const custom = { ...draft, finalPoint: { x: 3, y: 40 } };
+  assert.deepEqual(resolveRelaySecond(custom, completed).receivePoint, { x: 3, y: 40 });
+
+  // 首段完成后手动改最终目标：更新草稿后第二段只执行新目标。
+  const changed = retargetRelayDraft(draft, completed, { receiverId: '1B', receivePoint: bases.third, targetBase: 'third' });
+  const manual = resolveRelaySecond(changed, completed);
+  assert.equal(manual.receiverId, '1B');
+  assert.deepEqual(manual.receivePoint, bases.third);
+  const second = applyScenarioCommand(completed, { kind: 'throw', receiverId: manual.receiverId, receivePoint: manual.receivePoint });
+  assert.equal(second.actions[second.actions.length - 1]!.payload.receiverId, '1B');
+  const done = completeFirstLeg(second, '1B');
+  assert.equal(done.state.ballOwner, '1B');
+  // 第二段完成后旧接应计划失效，不能再次继续；新直传必须可用。
+  assert.notEqual(matchRelayCompletion(draft, done), 'awaitingSecond');
+  assert.throws(() => resolveRelaySecond(draft, done), RangeError);
+  const fresh = applyScenarioCommand(done, { kind: 'throw', receiverId: 'C', receivePoint: bases.home });
+  assert.equal(fresh.state.throw!.receiverId, 'C');
+  assert.notEqual(fresh.state.throw!.receiverId, 'SS');
+});
+
+test('接应首段在飞行中不能重复安排第二段/接应；失效提示明确', () => {
+  const { first, draft } = relayFixture('relay-second-flight');
+  assert.equal(matchRelayCompletion(draft, first), 'notReady');
+  assert.throws(() => resolveRelaySecond(draft, first), /首段尚未接稳/);
+  // 首段完成后把球权改走（模拟用户另传或读档回退），旧计划必须失效。
+  const completed = completeFirstLeg(first);
+  const moved = { ...completed, state: { ...completed.state, ballOwner: '1B' } };
+  assert.equal(matchRelayCompletion(draft, moved), 'stale');
+  assert.throws(() => resolveRelaySecond(draft, moved), /已失效/);
 });
